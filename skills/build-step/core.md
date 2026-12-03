@@ -125,7 +125,7 @@ The core names capability tiers only; host adapters resolve identities.
 | Developer arm | Inherits the invoking session unless the host adapter pins a builder **[D1]** | Host adapter |
 | Code and runtime reviewer arms | The reviewer tier (`sonnet` in the tier map, restoring the binding lost in `7e5db1a`), never an inherited escalated session; the UI arm must accept images **[D2, D3]** | Tier map via host adapter |
 | Deep-lane lenses | review-deep's own per-lens tiers; build-step does not re-pin them | review-deep |
-| Phone-a-friend diagnosis arm | `fable` tier, at most once per run, advisory | Workspace tier policy **[D6]** |
+| Phone-a-friend diagnosis arm | Codex Astra only, at most once per run, advisory; unavailable on Claude | Workspace tier policy **[D6]** |
 
 At Step 0 the orchestrator records its own requested, configured and observed model and effort. Every
 dispatch records the arm's requested model and effort, the configured identity it would otherwise
@@ -711,8 +711,12 @@ test or gate error counts as a material finding for the checks below. Then, in o
    refactor of the shared invariant, not another line patch. This stays inside the budget and is not a
    halt.
 3. **Phone-a-friend** (at most once per run). At the first re-scope, if a round remains and
-   `.build-step/diagnosis.md` does not exist: before dispatching the re-scoped round, spawn one
-   read-only, fresh-context diagnosis arm at the `fable` tier. Feed it the defect verbatim, every
+   `.build-step/diagnosis-attempted.md` does not exist: write that marker before any
+   dispatch or host-unavailable skip. On Codex, before dispatching the re-scoped
+   round spawn one read-only, fresh-context diagnosis arm with the top Astra model. On Claude,
+   report `phone-a-friend: diagnosis arm skipped (no stronger-model help on Claude)`;
+   on other hosts report the arm unavailable. Continue without dispatch on those hosts.
+   Feed an available arm the defect verbatim, every
    attempted fix and why it failed, and the worktree path. It returns user-debug's Diagnosis Block
    (Symptom, Reproduction, Primary sources, Suspected root cause, Confidence, Memory entries that
    apply), written to `.build-step/diagnosis.md` and prepended to the re-scoped prompt as a hypothesis
@@ -720,7 +724,8 @@ test or gate error counts as a material finding for the checks below. Then, in o
    `phone-a-friend: diagnosis arm skipped (<reason>)` and continue unchanged.
 4. **Next round or budget exhausted.** If the budget has rounds left, go to Step 2 in the same
    worktree. Otherwise end the run `iteration budget exhausted` (terminal `REJECTED` on `auto`,
-   `NEEDS WORK` otherwise). If the diagnosis arm has not run, run it once in report-only mode, also
+   `NEEDS WORK` otherwise). On Codex, if `.build-step/diagnosis-attempted.md` does
+   not exist, write it before one report-only dispatch, also
    feeding it the per-round finding counts, the cross-round trend (non-monotonic counts and the
    round with the fewest findings, the revert candidate) and any oscillation note, and mark its Block
    UNVERIFIED in the report. Exhaustion never becomes PASS.
@@ -802,10 +807,11 @@ A BLOCKED report then prints `Remaining findings:` with the per-reviewer summary
 block; under a channel it prints "deferred file: parent-derived" instead of the path, standalone it
 prints the path.
 
-A BLOCKED report on a code-defect outcome ends with a handoff, preceded by its execution line:
+A BLOCKED report on a code-defect outcome names the block and directs the lane to other
+approved work. On Codex only, it may also end with this fresh diagnosis handoff:
 
 ```text
-Run in: fresh window @ <project dir> - Model: Fable (hard root-cause diagnosis, per the tier policy)
+Run in: fresh Codex window @ <project dir> - Model: Astra (hard root-cause diagnosis, per the tier policy)
 /user-debug --symptom "<failing test or finding, verbatim>" --repro "<failing command>"
 State pin: <git rev-parse HEAD> on <branch>; if it differs on arrival, re-orient first.
 Deliverable: a verified diagnosis and fix design or plan revision, not another fix round.
