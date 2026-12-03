@@ -1,5 +1,9 @@
 # Skill Mesh plan
 
+## Toolkit v4 first milestone — approved preparation, build pending
+
+The reviewed [v3 close-out and stuck-lane plan](documentation/v3-closeout-and-stuck-lane-plan.md) is the execution source for releases v3.0.5, v3.1.0 and v3.1.1. The operator approved placing this plan in the repository on 2026-12-03; no build or installation has started from it. Its numbered steps and dependencies govern this workstream. Earlier v4-program and patch-list status below is historical where it conflicts with this plan.
+
 ## v4 program - started 2026-11-13
 
 **Status: STARTED as a planning record. Nothing is built, and no v4 step can be dispatched until its
