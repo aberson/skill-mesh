@@ -373,9 +373,20 @@ sits here, before Step 10, and other plans' references to Steps 1 to 15 stay val
 - **Issue:** #
 - **Flags:** --reviewers deep
 - **Files:** `skills/build-step/core.md`, `skills/build-step/providers/claude.md`, `skills/build-step/providers/codex.md`, `_shared/build_step_verdict.py` (writer and reader), `skills/build-phase/core.md` (section 2c only), `skills/build-phase/providers/codex.md`, `tests/distributions/test_distributions.py`, `tests/distributions/test_lane_inbox_hooks.py`, `tests/package-integrity/test_codex_agent_isolation_contract.py`, `tests/package-integrity/test_codex_capability_claims_honesty.py`, `documentation/release-candidate-report.md`
-- **Produces:** the ladder for reviewer or quota shortage (the same reviewers run one at a time instead of together, never fewer reviewers, one coordinator note, one Astra diagnosis on Codex, then stop the step); verdict sidecar schema 3: `reason_class` joins `SIGNED_FIELDS`, with the closed values `findings`, `reviewers_unavailable`, `guard_denied`, `out_of_credits`, `run_state` defined in section 5 and owned by `_shared/build_step_verdict.py`; the writer sets it from the cause, using `run_state` for any cause it does not recognise; the reader accepts schema 2 (seven signed fields) and schema 3 (eight) and rejects every other shape; the ADVANCE or BLOCKED rule is unchanged.
+- **Produces:** the ladder for reviewer or quota shortage (the same reviewers run one at a time instead of together, never fewer reviewers, one coordinator note, one Astra diagnosis on Codex, then stop the step); verdict sidecar schema 3: `reason_class` joins `SIGNED_FIELDS`, with the closed values `findings`, `reviewers_unavailable`, `guard_denied`, `out_of_credits`, `run_state` defined in section 5 and owned by `_shared/build_step_verdict.py`; the writer sets it from the cause, using `run_state` for any cause it does not recognise; the reader accepts schema 2 (seven signed fields) and schema 3 (eight) and rejects every other shape; the ADVANCE or BLOCKED rule is unchanged. The workspace timeline reads this signed reason from the owner reader, not from a second classification.
 - **Done when:** the step's record lists every reader of the sidecar found by a repository search (compared with the list in section 2), with a verdict per site; tests that pin the field list are updated to the schema 3 list and no other assertion in them changes; new tests show each reason class is written for its cause, that an unrecognised cause writes `run_state`, that a signed schema 2 sidecar classifies exactly as before, that a schema 3 sidecar with an unsigned or unknown `reason_class` is BLOCKED, and that the names are imported from the owner module, not redefined (an identity assertion); reviewer count and independence rules are unchanged in the diff; `python tools/change_pack.py --rc-report` is green with the regenerated report in the same change.
 - **Depends on:** 10
+
+### Step 19: Record each build stage for the workspace timeline
+- **Status:** PENDING
+- **Problem:** A finished build receipt does not show how long its build, small test, full pack, review round, landing, or check after landing took.
+- **Type:** code
+- **Issue:** #
+- **Flags:** --reviewers code
+- **Files:** the build-step run-record writer and reader, their tests, and the local record contract
+- **Produces:** one durable stage receipt per transition in the existing build-step run folder, naming run id, plan step, candidate SHA when known, stage, review round when applicable, start and end UTC, outcome, and source receipt path. It references the signed Step 11 verdict rather than copying or re-signing it. A read-only owner command exposes these receipts to workspace monitoring. This step is scheduled after Step 11 and before the Step 15 release.
+- **Done when:** a synthetic run shows ordered stage intervals for build, small test, full pack, two review rounds, landing, and check after landing; a retry has a distinct attempt id; an interrupted stage is reported as open or unknown, never as passed; the focused tests and per-change pack pass.
+- **Depends on:** 11
 
 ### Step 12: Halt contract gains "park" beside "stop"
 - **Problem:** The contract knows only whole-run halts, and its wording lives in eleven places.
@@ -393,7 +404,7 @@ sits here, before Step 10, and other plans' references to Steps 1 to 15 stay val
 - **Issue:** #
 - **Flags:** --reviewers deep
 - **Files:** `skills/build-phase/core.md`, `skills/build-phase/providers/codex.md`, `skills/build-phase/providers/gpt.md`, `skills/build-queue/core.md`, `documentation/release-candidate-report.md`, build-phase tests and fixtures
-- **Produces:** on a BLOCKED step: status `PARKED` with its reason in the plan (uncommitted, as today), an issue comment, the kept worktree path; every step that depends on it, directly or through other steps, marked `HELD (waits on Step N)` and not started; the run continues with the next step whose dependencies are all DONE; a closing report listing done, parked and held steps and the resume command. A step with no `Depends on` counts as depending on all earlier steps. `out_of_credits` stops the run at once with the same report. The four-step fixture plan is also shipped as a copyable file the operator uses in Step 15.
+- **Produces:** on a BLOCKED step: status `PARKED` with its reason in the plan (uncommitted, as today), an issue comment, the kept worktree path; every step that depends on it, directly or through other steps, marked `HELD (waits on Step N)` and not started; the run continues with the next step whose dependencies are all DONE; a closing report listing done, parked and held steps and the resume command. A step with no `Depends on` counts as depending on all earlier steps. `out_of_credits` stops the run at once with the same report. The park or hold record names its UTC time, run id, and blocking step so the timeline can show one stop without guessing its start. The four-step fixture plan is also shipped as a copyable file the operator uses in Step 15.
 - **Done when:** the step's record lists every reader of step `Status` values (at least plan-wrap's completion gate, build-phase Step 0's already-done check, build-queue, lane-status, repo-update and dev-observatory's plan scraper) with a verdict per reader on `PARKED` and `HELD`, and none of them counts either as done; an integration test drives the production build-phase path over a four-step fixture plan (Step 2 blocked, Step 3 depends on 2, Step 4 independent) and ends with 1 DONE, 2 PARKED, 3 HELD, 4 DONE; a second fixture with `out_of_credits` on Step 2 starts no later step; a third with a red gate after a merge stops as today; `--resume 2` after the park is cleared builds 2 then 3; `python tools/change_pack.py --rc-report` is green with the regenerated report in the same change.
 - **Depends on:** 11, 12
 
@@ -403,7 +414,7 @@ sits here, before Step 10, and other plans' references to Steps 1 to 15 stay val
 - **Issue:** #
 - **Flags:** --reviewers code
 - **Files:** `skills/build-phase/core.md`, `_shared/lane-inbox-hooks.md`, `_shared/lane_inbox.py`, their tests
-- **Produces:** one Passing Notes blocker note per parked step to the lane's coordinator, and on `out_of_credits` one note plus a card update; both follow the advisory-call convention (fail open, never block, skipped silently when the tool is absent).
+- **Produces:** one Passing Notes blocker note per parked step to the lane's coordinator, and on `out_of_credits` one note plus a card update; both follow the advisory-call convention (fail open, never block, skipped silently when the tool is absent). Each posted note carries the run id and blocked step in its subject or reference, and the local park record retains the returned note id when delivery succeeds; the timeline joins them by that id rather than duplicating the notice.
 - **Done when:** a test with a fake `passing-notes` on PATH shows exactly one note per park and one per clean stop; with the tool absent the run's result and exit are unchanged; no note body contains a prompt or a command line.
 - **Depends on:** 13
 
@@ -414,8 +425,8 @@ sits here, before Step 10, and other plans' references to Steps 1 to 15 stay val
 - **Flags:** none
 - **Files:** none
 - **Produces:** tag `v3.1.0`; both profiles installed at a quiet point; the try-it point carried out; the operator's keep, change or drop answer per highlight.
-- **Done when:** the Step 5 check prints `v3.1.0` on both homes; the coding root's `.claude/rules/code-quality.md` carries the owner text from `documentation/halt-contract-owner-text.md` (dev main's commit, see Step 12); in a throwaway project using a copy of Step 13's fixture plan (its second step cannot pass), a Codex builder lane's run ends with that step parked, its dependant held, the independent step built, and one note in the coordinator's inbox; the operator's answers are recorded in the step's issue.
-- **Depends on:** 13, 14
+- **Done when:** the Step 5 check prints `v3.1.0` on both homes; the coding root's `.claude/rules/code-quality.md` carries the owner text from `documentation/halt-contract-owner-text.md` (dev main's commit, see Step 12); in a throwaway project using a copy of Step 13's fixture plan (its second step cannot pass), a Codex builder lane's run ends with that step parked, its dependant held, the independent step built, and one note in the coordinator's inbox; the stage receipt, park record and note id join to that one stop; the operator's answers are recorded in the step's issue.
+- **Depends on:** 13, 14, 19
 
 ### Part 3: release v3.1.1
 
