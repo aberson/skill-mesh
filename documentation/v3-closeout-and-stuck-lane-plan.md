@@ -1,9 +1,7 @@
 # Skill Mesh: v3 close-out (v3.0.5) and stuck-lane behaviour
 
-**State:** REDLINED 2026-12-02 (operator feedback folded; plan-wrap pending). **Placement:** drafted outside the repository because the
-Skill Mesh checkout is on another lane's branch (`kit-wording/no-automatic-fable`, four
-modified files). Move to `documentation/v3-closeout-and-stuck-lane-plan.md` and link it from
-`plan.md` once that lane has merged or released the checkout. Paths below are relative to
+**State:** reviewed and wrapped 2026-12-02; placed in this repository 2026-12-03; implementation pending. **Placement:** this is `documentation/v3-closeout-and-stuck-lane-plan.md`, linked from
+`plan.md` after the `kit-wording/no-automatic-fable` lane's source landed. Paths below are relative to
 the Skill Mesh repository unless they start with `<coding-root>/`.
 
 **Parent:** `plan.md`, sections "v4 program" and "Patch fix list". This plan closes the patch
@@ -45,7 +43,7 @@ and reviewer or quota shortages are recurring causes
 
 ## 2. Existing Context
 
-- **Released:** tags `v3.0.0` to `v3.0.4`; `main` equals `origin/main` at `98a4e67`. `plan.md`
+- **Released at drafting:** tags `v3.0.0` to `v3.0.4`; `main` then equalled `origin/main` at `98a4e67`. The no-automatic-Fable wording later landed at `6eb9d7c`, before this plan was placed. `plan.md`
   was last edited 2026-11-17 and has no record of v3.0.3 or v3.0.4.
 - **A blocked step stops the phase.** `skills/build-phase/core.md` section 2c classifies
   everything except `PASS` / `DEFERRED-TO-UAT` with a null halt as BLOCKED (lines 655-679).
@@ -73,10 +71,9 @@ and reviewer or quota shortages are recurring causes
   build-queue core, build-step core and its Codex and GPT adapters, review-deep core,
   skill-iterate core, task-handoff core). Search root: `skills/` only; `_shared/`, `tests/`
   and `documentation/` were not searched and Step 12 must search them.
-- **Phone-a-friend.** On branch `kit-wording/no-automatic-fable` (uncommitted, base
-  `98a4e67`) `skills/build-step/core.md` already reads "Codex Astra only, at most once per
-  run, advisory; unavailable on Claude" (line 128) and lines 715-723 (true of that branch
-  only; `main` still names the `fable` tier there). Lane `kit-wording` owns landing it. That lane's pack run
+- **Phone-a-friend.** The `kit-wording/no-automatic-fable` work landed on `main` at `6eb9d7c`.
+  `skills/build-step/core.md` reads "Codex Astra only, at most once per run, advisory; unavailable on Claude".
+  That lane's pack run
   ended `1 failed, 647 passed, 176 errors`; the errors are a Temp path the Codex sandbox could
   not reach, and one failure is unexplained
   (`<coding-root>/docs/two-computers/evidence/kit-wording/commands-and-status.txt`).
