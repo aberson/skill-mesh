@@ -90,12 +90,12 @@ def test_real_manifest_verifies():
     assert code == 0, payload
     assert payload["ok"] is True
     assert payload["findings"] == []
-    assert payload["members"] == 6
+    assert payload["members"] == 8
     assert payload["release"] is False
     assert payload["manifest"] == "config/companions.json"
 
 
-def test_real_manifest_holds_the_six_rows_at_their_plan_time_rings():
+def test_real_manifest_holds_the_eight_rows_at_their_plan_time_rings():
     manifest = real_manifest()
     assert manifest["schema_version"] == 1
     rings = {row["slug"]: row["ring"] for row in manifest["members"]}
@@ -108,6 +108,8 @@ def test_real_manifest_holds_the_six_rows_at_their_plan_time_rings():
         # Plan Step 16 (#295) promoted switchboard's registry and apply to core.
         "switchboard": "core",
         "changed-check": "candidate",
+        "paper-trail": "candidate",
+        "mesh-lens": "candidate",
     }
     slugs = [row["slug"] for row in manifest["members"]]
     assert slugs == sorted(slugs)
@@ -323,7 +325,7 @@ def test_release_passes_once_every_member_is_tagged(tmp_path):
     for row in manifest["members"]:
         if row["ring"] in ("core", "optional"):
             row["tag"] = "v0.1.0"
-    member(manifest, "changed-check")["tag"] = "v12.0.3"
+    member(manifest, "mesh-lens")["tag"] = "v12.0.3"
     path = write_manifest(tmp_path, manifest)
     code, payload, _ = run_json("verify", "--release", "--manifest", str(path))
     assert code == 0, payload
@@ -407,8 +409,8 @@ def test_member_callers_are_not_resolved_in_the_tree(tmp_path):
 
 def test_candidate_may_have_no_caller_and_no_repo(tmp_path):
     manifest = real_manifest()
-    member(manifest, "changed-check")["repo"] = None
-    assert member(manifest, "changed-check")["callers"] == []
+    member(manifest, "mesh-lens")["repo"] = None
+    assert member(manifest, "mesh-lens")["callers"] == []
     code, payload, _ = run_json(
         "verify", "--manifest", str(write_manifest(tmp_path, manifest))
     )
@@ -503,9 +505,9 @@ def test_member_hook_without_settings_flag_refused(tmp_path):
         lambda m: member(m, "tripwire").update(contract=None),
         lambda m: member(m, "tripwire").update(health=[]),
         lambda m: member(m, "tripwire").update(candidate_note="not a candidate"),
-        lambda m: member(m, "changed-check").update(candidate_note=None),
+        lambda m: member(m, "mesh-lens").update(candidate_note=None),
         lambda m: member(m, "passing-notes")["skills"].update(names=[]),
-        lambda m: member(m, "changed-check").update(slug="changed_check"),
+        lambda m: member(m, "paper-trail").update(slug="paper_trail"),
         lambda m: m.update(schema_version=0),
         lambda m: m.update(extra=[]),
     ],
@@ -535,13 +537,13 @@ def test_other_shape_violations_exit_20(tmp_path, mutate):
 def _only_candidate(slug):
     """A one-member manifest (so sort order cannot add a finding)."""
     manifest = real_manifest()
-    row = member(manifest, "changed-check")
+    row = member(manifest, "mesh-lens")
     row.update(slug=slug, repo=None)
     manifest["members"] = [row]
     return manifest
 
 
-@pytest.mark.parametrize("slug", ["-changed-check", "--help", "-", ""])
+@pytest.mark.parametrize("slug", ["-mesh-lens", "--help", "-", ""])
 def test_slug_must_start_with_a_letter_or_digit(tmp_path, slug):
     path = write_manifest(tmp_path, _only_candidate(slug))
     code, payload, _ = run_json("verify", "--manifest", str(path))
@@ -551,7 +553,7 @@ def test_slug_must_start_with_a_letter_or_digit(tmp_path, slug):
 
 def test_one_member_green_anchor(tmp_path):
     """The helper above is valid with an ordinary slug, so the 20s are the slug's."""
-    path = write_manifest(tmp_path, _only_candidate("changed-check"))
+    path = write_manifest(tmp_path, _only_candidate("mesh-lens"))
     code, payload, _ = run_json("verify", "--manifest", str(path))
     assert code == 0, payload
 
@@ -719,7 +721,11 @@ def test_inspect_lists_every_row_by_ring():
     assert code == 0
     assert payload["schema_version"] == 1
     assert payload["rings"] == {
-        "candidate": ["changed-check"],
+        "candidate": [
+            "changed-check",
+            "mesh-lens",
+            "paper-trail",
+        ],
         "core": ["drift-ranger", "passing-notes", "switchboard", "tripwire"],
         "optional": ["find-again"],
     }
@@ -735,7 +741,7 @@ def test_inspect_lists_every_row_by_ring():
 def test_inspect_installable_follows_ring_and_tag(tmp_path):
     manifest = with_null_tags(real_manifest())
     member(manifest, "tripwire")["tag"] = "v0.1.0"
-    member(manifest, "changed-check")["tag"] = "v0.1.0"
+    member(manifest, "mesh-lens")["tag"] = "v0.1.0"
     code, payload, _ = run_json(
         "inspect", "--manifest", str(write_manifest(tmp_path, manifest))
     )
@@ -804,7 +810,7 @@ MALFORMED = [
     ("health-object", lambda m: member(m, "tripwire").update(health={})),
     ("health-nested", lambda m: member(m, "tripwire").update(health=[["x"]])),
     ("cli-list", lambda m: member(m, "tripwire").update(cli=[])),
-    ("note-list", lambda m: member(m, "changed-check").update(candidate_note=[])),
+    ("note-list", lambda m: member(m, "mesh-lens").update(candidate_note=[])),
 ]
 
 
@@ -1143,7 +1149,7 @@ SCHEMA_REFUSES = [
     ("note-on-core", lambda m: member(m, "tripwire").update(candidate_note="x")),
     (
         "candidate-without-note",
-        lambda m: member(m, "changed-check").update(candidate_note=None),
+        lambda m: member(m, "mesh-lens").update(candidate_note=None),
     ),
 ]
 

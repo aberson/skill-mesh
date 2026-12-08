@@ -51,6 +51,36 @@
       "candidate_note": null
     },
     {
+      "slug": "mesh-lens",
+      "ring": "candidate",
+      "repo": "https://github.com/aberson/mesh-lens",
+      "tag": null,
+      "cli": "mesh-lens",
+      "health": ["mesh-lens", "--version"],
+      "contract": null,
+      "callers": [],
+      "skills": null,
+      "setup_write": null,
+      "hooks": [],
+      "setup": [],
+      "candidate_note": "Toolkit H07; needs real telemetry"
+    },
+    {
+      "slug": "paper-trail",
+      "ring": "candidate",
+      "repo": "https://github.com/aberson/paper-trail",
+      "tag": null,
+      "cli": "paper-trail",
+      "health": ["paper-trail", "--version"],
+      "contract": null,
+      "callers": [],
+      "skills": null,
+      "setup_write": null,
+      "hooks": [],
+      "setup": [],
+      "candidate_note": "Toolkit H05, after the open quote-injection finding on candidate C3 closes"
+    },
+    {
       "slug": "passing-notes",
       "ring": "core",
       "repo": "https://github.com/aberson/passing-notes",
