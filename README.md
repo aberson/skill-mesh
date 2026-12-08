@@ -543,8 +543,6 @@ prints the entry to look for and never trusts it for you.
 | [tripwire](https://github.com/aberson/tripwire) | core | `v0.1.2` | `hooks/claude/tripwire-pretool.ps1` in its own repository | the `tripwire` command; a Claude Code `PreToolUse` hook; a Codex `PreToolUse` hook |
 | [find-again](https://github.com/aberson/find-again) | optional | `v0.1.0` | `skills/plan-feature/core.md` | the `find-again` command; prints its setup steps |
 | [changed-check](https://github.com/aberson/changed-check) | candidate | none yet | none yet | nothing; listed only |
-| [mesh-lens](https://github.com/aberson/mesh-lens) | candidate | none yet | none yet | nothing; listed only |
-| [paper-trail](https://github.com/aberson/paper-trail) | candidate | none yet | none yet | nothing; listed only |
 <!-- companions-table:members:end -->
 
 This table is generated from [`config/companions.json`](config/companions.json) by
