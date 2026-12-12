@@ -223,7 +223,7 @@ A sidecar with no `reason_class` (schema 2) and a non-advancing result is treate
 | Stronger-model help | Astra only, Codex host only, once per run; on Claude report and move on; never Fable | operator | Budget blowouts from automatic Fable | none |
 | Blocked step | Park it, never build a dependant, continue with independent steps | operator (piece C) | A blocked step must not end the run | none |
 | Out of credits | Stop cleanly: one note, card update, nothing further | operator (piece C) | Avoid a retry storm | none |
-| Reviewers unavailable or quota used up | Smaller batches where that fits, tell the coordinator, ask Astra once, then park. Smaller batches means running the same reviewers one at a time instead of together; it never means fewer reviewers. | operator (piece C) | As decided | none |
+| Reviewers unavailable or quota used up | Smaller batches where that fits, tell the coordinator, ask Astra once on a Codex host (none on Claude), then park. Smaller batches means running the same reviewers one at a time instead of together; it never means fewer reviewers. | operator (piece C) | As decided | none |
 | Guard denied an action | Park the item; only the operator overrides | operator (decision S) | A false alarm must not stop a night | none |
 | Name of the Part 2 release | `v3.1.0` | operator, 2026-12-02 (redline D1) | Chosen over the drafted `v4.0.0-alpha.1` | none |
 | Steps without `Depends on` | Treated as depending on every earlier step | agent default, accepted by the operator 2026-12-02 | Never build on a parked step by accident | none |
@@ -501,7 +501,7 @@ Passing Notes `v0.2.0` (Passing Notes plan Step 41).
 | P2 | P | Stronger-model help is Astra only, Codex host only, once per run; on Claude report and move on; never Fable | stands |
 | P3 | P | A blocked step is parked, no dependant is built, independent steps continue | stands |
 | P4 | P | Out of credits: stop cleanly with one note and a card update, nothing further | stands |
-| P5 | P | Reviewers unavailable or quota used up: smaller batches where that fits, tell the coordinator, ask Astra once, then park | stands |
+| P5 | P | Reviewers unavailable or quota used up: smaller batches where that fits, tell the coordinator, ask Astra once on a Codex host (none on Claude), then park | stands |
 | P6 | P | A guard denial parks the item; only the operator overrides | stands |
 | D1 | D | The Part 2 release is named `v3.1.0` (was `v4.0.0-alpha.1`) | changed 2026-12-02 |
 | D2 | D | A step without `Depends on` is treated as depending on every earlier step | stands |
