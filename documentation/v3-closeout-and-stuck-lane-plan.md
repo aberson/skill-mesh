@@ -36,7 +36,7 @@ Proposal: docs/plan-redline/coding-root-skill-mesh-v3-closeout-and-stuck-lane-pl
   or when a guard denies an action, the run parks that item and continues with work that does
   not depend on it. When credits run out, the run stops cleanly with one note.
 
-Beneficiary: the operator, who leaves builds running overnight on Codex builder lanes.
+Beneficiary: the operator, who leaves builds running overnight on builder lanes (Claude windows in the first milestone).
 Reason: 29 recorded stops of unattended work, of which a blocked step ending a whole phase
 and reviewer or quota shortages are recurring causes
 (`<coding-root>/docs/two-computers/away-check-findings.html`).
@@ -373,7 +373,7 @@ sits here, before Step 10, and other plans' references to Steps 1 to 15 stay val
 - **Issue:** #
 - **Flags:** --reviewers deep
 - **Files:** `skills/build-step/core.md`, `skills/build-step/providers/claude.md`, `skills/build-step/providers/codex.md`, `_shared/build_step_verdict.py` (writer and reader), `skills/build-phase/core.md` (section 2c only), `skills/build-phase/providers/codex.md`, `tests/distributions/test_distributions.py`, `tests/distributions/test_lane_inbox_hooks.py`, `tests/package-integrity/test_codex_agent_isolation_contract.py`, `tests/package-integrity/test_codex_capability_claims_honesty.py`, `documentation/release-candidate-report.md`
-- **Produces:** the ladder for reviewer or quota shortage (the same reviewers run one at a time instead of together, never fewer reviewers, one coordinator note, one Astra diagnosis on Codex, then stop the step); verdict sidecar schema 3: `reason_class` joins `SIGNED_FIELDS`, with the closed values `findings`, `reviewers_unavailable`, `guard_denied`, `out_of_credits`, `run_state` defined in section 5 and owned by `_shared/build_step_verdict.py`; the writer sets it from the cause, using `run_state` for any cause it does not recognise; the reader accepts schema 2 (seven signed fields) and schema 3 (eight) and rejects every other shape; the ADVANCE or BLOCKED rule is unchanged. The workspace timeline reads this signed reason from the owner reader, not from a second classification.
+- **Produces:** the ladder for reviewer or quota shortage (the same reviewers run one at a time instead of together, never fewer reviewers, one coordinator note, one Astra diagnosis on a Codex host (skipped on Claude, as build-step already says), then stop the step); verdict sidecar schema 3: `reason_class` joins `SIGNED_FIELDS`, with the closed values `findings`, `reviewers_unavailable`, `guard_denied`, `out_of_credits`, `run_state` defined in section 5 and owned by `_shared/build_step_verdict.py`; the writer sets it from the cause, using `run_state` for any cause it does not recognise; the reader accepts schema 2 (seven signed fields) and schema 3 (eight) and rejects every other shape; the ADVANCE or BLOCKED rule is unchanged. The workspace timeline reads this signed reason from the owner reader, not from a second classification.
 - **Done when:** the step's record lists every reader of the sidecar found by a repository search (compared with the list in section 2), with a verdict per site; tests that pin the field list are updated to the schema 3 list and no other assertion in them changes; new tests show each reason class is written for its cause, that an unrecognised cause writes `run_state`, that a signed schema 2 sidecar classifies exactly as before, that a schema 3 sidecar with an unsigned or unknown `reason_class` is BLOCKED, and that the names are imported from the owner module, not redefined (an identity assertion); reviewer count and independence rules are unchanged in the diff; `python tools/change_pack.py --rc-report` is green with the regenerated report in the same change.
 - **Depends on:** 10
 
@@ -425,7 +425,7 @@ sits here, before Step 10, and other plans' references to Steps 1 to 15 stay val
 - **Flags:** none
 - **Files:** none
 - **Produces:** tag `v3.1.0`; both profiles installed at a quiet point; the try-it point carried out; the operator's keep, change or drop answer per highlight.
-- **Done when:** the Step 5 check prints `v3.1.0` on both homes; the coding root's `.claude/rules/code-quality.md` carries the owner text from `documentation/halt-contract-owner-text.md` (dev main's commit, see Step 12); in a throwaway project using a copy of Step 13's fixture plan (its second step cannot pass), a Codex builder lane's run ends with that step parked, its dependant held, the independent step built, and one note in the coordinator's inbox; the stage receipt, park record and note id join to that one stop; the operator's answers are recorded in the step's issue.
+- **Done when:** the Step 5 check prints `v3.1.0` on both homes; the coding root's `.claude/rules/code-quality.md` carries the owner text from `documentation/halt-contract-owner-text.md` (dev main's commit, see Step 12); in a throwaway project using a copy of Step 13's fixture plan (its second step cannot pass), a Claude builder lane's run (opened by lane-open on Opus) ends with that step parked, its dependant held, the independent step built, and one note in the coordinator's inbox; the stage receipt, park record and note id join to that one stop; the operator's answers are recorded in the step's issue.
 - **Depends on:** 13, 14, 19
 
 ### Part 3: release v3.1.1
@@ -441,7 +441,7 @@ Passing Notes `v0.2.0` (Passing Notes plan Step 41).
 - **Flags:** --reviewers deep
 - **Files:** `config/companions.json`, `tools/install-companions.ps1`, `tools/companions.py`, `tools/companion_settings.py`, `tests/companions/test_companions_install.py`, `tests/companions/test_companion_codex_hooks.py`, `tests/companions/test_companion_hooks.py`, `tests/companions/test_contracts.py`, `tests/companions/test_manifest.py`, `tests/distributions/test_path_choke_point.py`, `tests/behavioural/test_lesson_observations.py`
 - **Produces:** tripwire pinned at `v0.2.0` and Passing Notes at `v0.2.0`; a second tripwire hook record per host, named `guard`, sourced from `tripwire hook path --kind guard`, registered only on the tool matchers tripwire's coverage table marks "seen and deny honoured" for that host, and removed on uninstall; the ledger check extended to the second destination. The advisory hook's registration is unchanged. Nothing sets a guard mode: every rule stays in tripwire's default, `watch`.
-- **Done when:** `git ls-remote --tags` shows both `v0.2.0` tags, else the step ends blocked naming the missing tag; the companion contract tests pass against the new tags; an integration test installs through `tools/install-companions.ps1` into a fixture home and finds both tripwire hooks registered on each host, and an uninstall removes exactly those entries and leaves every other hook entry byte-identical; `python tools/change_pack.py --evidence <file>` exits 0.
+- **Done when:** `git ls-remote --tags` shows both `v0.2.0` tags, else the step ends blocked naming the missing tag; the companion contract tests pass against the new tags; an integration test installs through `tools/install-companions.ps1` into a fixture home and finds both tripwire hooks registered on the Claude host; on the Codex host, only the advisory hook, unless tripwire's coverage table marks a Codex path 'seen and deny honoured'; an uninstall removes exactly those entries and leaves every other hook entry byte-identical; `python tools/change_pack.py --evidence <file>` exits 0.
 - **Depends on:** 15
 
 ### Step 18: Release v3.1.1 and install it
@@ -451,7 +451,7 @@ Passing Notes `v0.2.0` (Passing Notes plan Step 41).
 - **Flags:** none
 - **Files:** none
 - **Produces:** the per-release sweep result; tag `v3.1.1`; both host profiles installed with companions at a quiet point.
-- **Done when:** `python tools/gate_preflight.py` passed and its line is recorded; `python -m pytest` from the repository root ends with 0 failed and 0 errors in its recorded summary line; the Step 5 check prints `v3.1.1` on both homes; each host's hook settings show tripwire's advisory hook and its guard hook; `tripwire guard mode` shows every rule in `watch`; the tripwire lane has been told with one note that watching can start.
+- **Done when:** `python tools/gate_preflight.py` passed and its line is recorded; `python -m pytest` from the repository root ends with 0 failed and 0 errors in its recorded summary line; the Step 5 check prints `v3.1.1` on both homes; the Claude host's hook settings show the advisory hook and the guard hook; the Codex host's show the advisory hook; `tripwire guard mode` shows every rule in `watch`; the tripwire lane has been told with one note that watching can start.
 - **Depends on:** 17
 
 ## 8. Risks and Open Questions
@@ -485,7 +485,7 @@ Passing Notes `v0.2.0` (Passing Notes plan Step 41).
 - **Per release (Steps 10, 15 and 18):** `python tools/gate_preflight.py`, then the repository-root
   `python -m pytest` in the background, then `powershell -File tools/release.ps1`.
 - **Live:** Step 10's installed check on both hosts; Step 15's throwaway-project run on a
-  Codex builder lane.
+  Claude builder lane.
 - **Deployment seam:** installs are a deployment seam; Steps 10 and 15 observe the installed
   profiles, not the source checkout. No scheduled or always-on behaviour is added, so no soak
   is required.
