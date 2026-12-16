@@ -38,9 +38,42 @@ import legacy_install_fixtures as fx
 PWSH = shutil.which("powershell")
 REPO_ROOT = Path(__file__).resolve().parents[2]
 INSPECT_SCRIPT = REPO_ROOT / "tools" / "inspect-host-install.ps1"
+BUILD_SCRIPT = REPO_ROOT / "tools" / "build-distributions.ps1"
+INSTALL_SCRIPT = REPO_ROOT / "tools" / "install-skill-mesh.ps1"
+GEN_ROUTER_SHIM_SCRIPT = REPO_ROOT / "tools" / "gen-router-shim.ps1"
 MANIFEST_PATH = REPO_ROOT / "config" / "skill-manifest.json"
+MAX_GENERATED_SHIM_BYTES = 12 * 1024
 
 pytestmark = pytest.mark.skipif(PWSH is None, reason="powershell is not available on PATH")
+
+
+def _expected_shim_bytes(target: Path):
+    normalized = str(target.resolve())
+    escaped = normalized.replace("'", "''")
+    lines = [
+        "<#",
+        "  GENERATED compatibility shim -- do not edit.",
+        "  Legacy path ." + "claude/lib/skill-router.ps1 delegating to the canonical",
+        "  runtime/skill-router.ps1. Emitted by tools/gen-router-shim.ps1.",
+        "#>",
+        "Set-StrictMode -Version Latest",
+        "$ErrorActionPreference = 'Stop'",
+        "",
+        "# Canonical neutral router this shim forwards to (baked at generation time).",
+        f"$targetRouter = '{escaped}'",
+        "if (-not (Test-Path -LiteralPath $targetRouter)) {",
+        '    [Console]::Error.WriteLine("skill-router shim: canonical router not found at $targetRouter")',
+        "    exit 3",
+        "}",
+        "",
+        "$psExe = (Get-Process -Id $PID).Path",
+        "if ([string]::IsNullOrWhiteSpace($psExe)) { $psExe = 'powershell' }",
+        "",
+        "# Forward every argument verbatim and preserve the router's exit code.",
+        "& $psExe -NoProfile -NonInteractive -File $targetRouter @args",
+        "exit $LASTEXITCODE",
+    ]
+    return (os.linesep.join(lines) + os.linesep).encode("utf-8")
 
 # Shapes built directly by the synthesizer. The two junction shapes need a second
 # directory outside the home, so they are assembled here on top of a base shape.
@@ -89,6 +122,105 @@ def _inspect_json(home, absolute=False):
     r = _run_inspect(home, fmt="json", absolute=absolute)
     assert r.returncode == 0, f"inspect failed:\n{r.stdout}\n{r.stderr}"
     return json.loads(r.stdout)
+
+
+def _verify_args(homes, fmt="json", absolute=False, allowed_shim_homes=()):
+    homes = [str(Path(home)) for home in homes]
+    args = [PWSH, "-NonInteractive", "-File", str(INSPECT_SCRIPT),
+            "-VerifyInstall", "-Format", fmt]
+    if absolute:
+        args.append("-AbsolutePaths")
+    # ValueFromRemainingArguments is the Windows PowerShell 5.1 -File binding
+    # seam. Keep the array parameter last and prove the public invocation directly.
+    if len(homes) == 1 and not allowed_shim_homes:
+        args.extend(["-TargetHome", homes[0]])
+    else:
+        args.extend(homes)
+    args.extend("AllowedRouterShimHome=" + str(Path(home))
+                for home in allowed_shim_homes)
+    return args
+
+
+def _run_verify(homes, fmt="json", absolute=False, allowed_shim_homes=()):
+    args = _verify_args(homes, fmt=fmt, absolute=absolute,
+                        allowed_shim_homes=allowed_shim_homes)
+    return subprocess.run(args, capture_output=True, text=True)
+
+
+def _verification_home(home: Path, version=2, extra=False, shim_home=None):
+    home.mkdir(parents=True)
+    rels = [fx.CLAUDE_ROOT + "/build-phase/SKILL.md",
+            fx.CLAUDE_ROOT + "/build-phase/core.md"]
+    bodies = [fx.generated_skill_md("build-phase", "claude"),
+              fx.generated_core_md("claude")]
+    hashes = {}
+    for rel, body in zip(rels, bodies):
+        target = home / Path(rel)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(body, encoding="utf-8")
+        hashes[rel] = hashlib.sha256(target.read_bytes()).hexdigest()
+    if extra:
+        target = home / Path(fx.CLAUDE_ROOT + "/operator-notes.txt")
+        target.write_text("consumer file\n", encoding="utf-8")
+    entry = {
+        "provider": "claude",
+        "discovery_subdir": fx.CLAUDE_ROOT,
+        "owned_files": rels,
+        "owned_file_hashes": hashes,
+        "created_dirs": [fx.CLAUDE_ROOT, fx.CLAUDE_ROOT + "/build-phase"],
+    }
+    if version == 2:
+        entry.update({
+            "release_tag": "v3.0.5",
+            "source_commit": "a" * 40,
+            "dist_checksums_sha256": "b" * 64,
+            "installed_at_utc": "2026-12-15T12:34:56.000Z",
+            "installer_version": "2",
+        })
+    runtime = home / "runtime" / "skill-router.ps1"
+    runtime.parent.mkdir(parents=True)
+    runtime.write_text("# router\n", encoding="utf-8")
+    shim_home = home if shim_home is None else Path(shim_home)
+    shim = shim_home / Path(fx.CLAUDE_ROOT).parent / "lib" / "skill-router.ps1"
+    shim.parent.mkdir(parents=True)
+    shim.write_bytes(_expected_shim_bytes(runtime))
+    ledger = {
+        "tool": "skill-mesh", "ledger_version": version,
+        "installs": {"claude": entry},
+        "router_shims": [{"path": str(shim), "target": str(runtime)}],
+    }
+    (home / fx.LEDGER_NAME).write_text(json.dumps(ledger, indent=2) + "\n", encoding="utf-8")
+    return home
+
+
+def _mutate_verification_ledger(home: Path, mutation):
+    path = home / fx.LEDGER_NAME
+    ledger = json.loads(path.read_text(encoding="utf-8"))
+    mutation(ledger)
+    path.write_text(json.dumps(ledger, indent=2) + "\n", encoding="utf-8")
+
+
+@pytest.fixture(scope="module")
+def installer_roundtrip_dist(tmp_path_factory):
+    """One real build shared by the Claude and Codex installer/verifier seams."""
+    root = tmp_path_factory.mktemp("host-inspect-roundtrip-dist")
+    manifest = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
+    build_phase = next(skill for skill in manifest["skills"]
+                       if skill["name"] == "build-phase")
+    small_manifest = root / "manifest.json"
+    small_manifest.write_text(json.dumps({
+        "portable_provider_contract": manifest["portable_provider_contract"],
+        "skills": [build_phase],
+    }), encoding="utf-8")
+    dist = root / "dist"
+    result = subprocess.run(
+        [PWSH, "-NonInteractive", "-File", str(BUILD_SCRIPT),
+         "-OutputDir", str(dist), "-Provider", "all",
+         "-ManifestPath", str(small_manifest)],
+        capture_output=True, text=True,
+    )
+    assert result.returncode == 0, result.stderr + result.stdout
+    return dist
 
 
 def _codes(d):
@@ -685,6 +817,732 @@ def test_valid_ledger_reports_no_unrecognized_providers(tmp_path):
     d = _inspect_json(_materialize("02-generated", tmp_path / "home"))
     assert d["ledger"]["unrecognized_provider_count"] == 0
     assert "LEDGER_UNKNOWN_PROVIDER" not in _codes(d)
+
+
+# --------------------------------------------------------------------------- #
+# Installed-release verification (v3 closeout Step 5)
+# --------------------------------------------------------------------------- #
+
+@pytest.mark.parametrize("provider", ["claude", "codex"])
+def test_real_installer_to_verifier_round_trip(
+        provider, installer_roundtrip_dist, tmp_path):
+    home = tmp_path / provider
+    install = subprocess.run(
+        [PWSH, "-NonInteractive", "-File", str(INSTALL_SCRIPT),
+         "-Provider", provider, "-Home", str(home),
+         "-DistDir", str(installer_roundtrip_dist)],
+        capture_output=True, text=True,
+    )
+    assert install.returncode == 0, install.stderr + install.stdout
+    # A real current install has no recorded shim; absence of verifier shim
+    # authority must preserve the original Step 5 behavior for that home.
+    result = _run_verify([home], allowed_shim_homes=[])
+    assert result.returncode == 0, result.stderr + result.stdout
+    verified = json.loads(result.stdout)["homes"][0]
+    assert verified["verdict"] == "intact"
+    assert verified["owned"] > 0
+    assert verified["missing"] == [] and verified["changed"] == []
+    assert [entry["provider"] for entry in verified["installs"]] == [provider]
+
+
+def test_verify_install_helper_default_emits_no_shim_authority_token():
+    args = _verify_args(["target-home"])
+    assert not any(arg.startswith("AllowedRouterShimHome=") for arg in args)
+
+
+def test_verify_install_recorded_shim_requires_verifier_allowed_home(tmp_path):
+    home = _verification_home(tmp_path / "home")
+    result = _run_verify([home], allowed_shim_homes=[])
+    assert result.returncode == 1, result.stderr + result.stdout
+    record = json.loads(result.stdout)["homes"][0]["router_shims"][0]
+    assert record["ok"] is False
+    assert record["reason"] == "untrusted-shim-path"
+
+
+def test_verify_install_public_file_rejects_existing_relative_allowed_shim_home(
+        tmp_path):
+    cwd = tmp_path / "cwd"
+    relative_authority = cwd / "relative-authority"
+    relative_authority.mkdir(parents=True)
+    home = _verification_home(tmp_path / "home", shim_home=relative_authority)
+    result = subprocess.run(
+        [PWSH, "-NonInteractive", "-File", str(INSPECT_SCRIPT),
+         "-VerifyInstall", "-Format", "json", str(home),
+         "AllowedRouterShimHome=relative-authority"],
+        cwd=cwd, capture_output=True, text=True,
+    )
+    assert result.returncode == 2, result.stderr + result.stdout
+    assert "requires a nonempty absolute directory path" in result.stderr
+    assert str(relative_authority) not in result.stdout + result.stderr
+
+
+def test_verify_install_public_file_accepts_direct_absolute_allowed_shim_home(
+        tmp_path):
+    home = _verification_home(tmp_path / "home")
+    result = subprocess.run(
+        [PWSH, "-NonInteractive", "-File", str(INSPECT_SCRIPT),
+         "-VerifyInstall", "-Format", "json", str(home),
+         "AllowedRouterShimHome=" + str(home)],
+        cwd=tmp_path, capture_output=True, text=True,
+    )
+    assert result.returncode == 0, result.stderr + result.stdout
+    record = json.loads(result.stdout)["homes"][0]["router_shims"][0]
+    assert record["ok"] is True and record["reason"] == "intact"
+
+
+def test_verify_install_multiple_target_and_allowed_shim_homes_via_file(tmp_path):
+    allowed_one = tmp_path / "allowed one"
+    allowed_two = tmp_path / "allowed,two"
+    first = _verification_home(tmp_path / "target one", shim_home=allowed_one)
+    second = _verification_home(tmp_path / "target two", shim_home=allowed_two)
+    before = [_tree_digest(path) for path in (first, second, allowed_one, allowed_two)]
+    result = _run_verify(
+        [first, second], allowed_shim_homes=[allowed_two, allowed_one])
+    assert result.returncode == 0, result.stderr + result.stdout
+    homes = json.loads(result.stdout)["homes"]
+    assert [item["home_index"] for item in homes] == [1, 2]
+    assert [item["ok"] for item in homes] == [True, True]
+    assert all(item["router_shims"][0]["reason"] == "intact" for item in homes)
+    assert before == [_tree_digest(path) for path in
+                      (first, second, allowed_one, allowed_two)]
+
+
+def test_verify_install_rejects_external_shim_path_even_when_bytes_match(tmp_path):
+    home = _verification_home(tmp_path / "home")
+    external_home = tmp_path / "external shim"
+    external_shim = external_home / ".claude" / "lib" / "skill-router.ps1"
+    external_shim.parent.mkdir(parents=True)
+    original = home / ".claude" / "lib" / "skill-router.ps1"
+    external_shim.write_bytes(original.read_bytes())
+    _mutate_verification_ledger(
+        home, lambda ledger: ledger["router_shims"][0].update(path=str(external_shim)))
+    result = _run_verify([home], allowed_shim_homes=[home])
+    assert result.returncode == 1, result.stderr + result.stdout
+    record = json.loads(result.stdout)["homes"][0]["router_shims"][0]
+    assert record["reason"] == "untrusted-shim-path"
+    assert str(external_home) not in result.stdout
+
+
+def test_verify_install_rejects_coordinated_external_target_tampering(tmp_path):
+    home = _verification_home(tmp_path / "home")
+    external = tmp_path / "external" / "skill-router.ps1"
+    external.parent.mkdir()
+    external.write_text("# external router\n", encoding="utf-8")
+    shim = home / ".claude" / "lib" / "skill-router.ps1"
+    shim.write_text("$targetRouter = '" + str(external).replace("'", "''") + "'\n",
+                    encoding="utf-8")
+    _mutate_verification_ledger(
+        home, lambda ledger: ledger["router_shims"][0].update(target=str(external)))
+    result = _run_verify([home], allowed_shim_homes=[home])
+    assert result.returncode == 1, result.stderr + result.stdout
+    record = json.loads(result.stdout)["homes"][0]["router_shims"][0]
+    assert record["reason"] == "unexpected-target"
+    assert str(external.parent) not in result.stdout
+
+
+def test_verify_install_rejects_external_recorded_target(tmp_path):
+    home = _verification_home(tmp_path / "home")
+    external = tmp_path / "external-target.ps1"
+    external.write_text("# external router\n", encoding="utf-8")
+    _mutate_verification_ledger(
+        home, lambda ledger: ledger["router_shims"][0].update(target=str(external)))
+    result = _run_verify([home], allowed_shim_homes=[home])
+    assert result.returncode == 1, result.stderr + result.stdout
+    record = json.loads(result.stdout)["homes"][0]["router_shims"][0]
+    assert record["reason"] == "unexpected-target"
+    assert record["actual_target"] == "<unknown>"
+    assert str(external) not in result.stdout
+
+
+def test_verify_install_rejects_shim_parent_reparse_before_read(tmp_path):
+    home = _verification_home(tmp_path / "home")
+    shim = home / ".claude" / "lib" / "skill-router.ps1"
+    shim_bytes = shim.read_bytes()
+    shutil.rmtree(home / ".claude" / "lib")
+    external = tmp_path / "external-lib"
+    external.mkdir()
+    (external / "skill-router.ps1").write_bytes(shim_bytes)
+    if not _make_junction(home / ".claude" / "lib", external):
+        pytest.skip("junction creation is not available")
+    result = _run_verify([home], allowed_shim_homes=[home])
+    assert result.returncode == 1, result.stderr + result.stdout
+    record = json.loads(result.stdout)["homes"][0]["router_shims"][0]
+    assert record["reason"] == "shim-path-not-literal"
+    assert "external-lib" not in result.stdout
+
+
+def test_verify_install_ordinary_generated_shim_is_intact(tmp_path):
+    home = _verification_home(tmp_path / "home")
+    generated = subprocess.run(
+        [PWSH, "-NonInteractive", "-File", str(GEN_ROUTER_SHIM_SCRIPT),
+         "-Destination", str(home),
+         "-RuntimeRouter", str(home / "runtime" / "skill-router.ps1")],
+        capture_output=True, text=True,
+    )
+    assert generated.returncode == 0, generated.stderr + generated.stdout
+    shim = home / ".claude" / "lib" / "skill-router.ps1"
+    assert shim.stat().st_size < MAX_GENERATED_SHIM_BYTES
+    result = _run_verify([home], allowed_shim_homes=[home])
+    assert result.returncode == 0, result.stderr + result.stdout
+    record = json.loads(result.stdout)["homes"][0]["router_shims"][0]
+    assert record["ok"] is True and record["reason"] == "intact"
+
+
+def test_verify_install_rejects_late_shim_target_reassignment_beyond_8k(tmp_path):
+    home = _verification_home(tmp_path / "home")
+    shim = home / ".claude" / "lib" / "skill-router.ps1"
+    late_target = str(home / "runtime" / "late-router.ps1").replace("'", "''")
+    shim.write_text(
+        shim.read_text(encoding="utf-8")
+        + "#" + ("padding" * 1400) + "\n"
+        + "$targetRouter = '" + late_target + "'\n",
+        encoding="utf-8",
+    )
+    assert 8192 < shim.stat().st_size < MAX_GENERATED_SHIM_BYTES
+    result = _run_verify([home], allowed_shim_homes=[home])
+    assert result.returncode == 1, result.stderr + result.stdout
+    record = json.loads(result.stdout)["homes"][0]["router_shims"][0]
+    assert record["ok"] is False
+    assert record["reason"] == "shim-content-mismatch"
+    assert record["actual_target"] == "<unknown>"
+
+
+def test_verify_install_rejects_multiple_shim_target_assignments_within_bound(
+        tmp_path):
+    home = _verification_home(tmp_path / "home")
+    shim = home / ".claude" / "lib" / "skill-router.ps1"
+    shim.write_text(
+        shim.read_text(encoding="utf-8") + "$TARGETROUTER = 'other.ps1'\n",
+        encoding="utf-8",
+    )
+    assert shim.stat().st_size < MAX_GENERATED_SHIM_BYTES
+    result = _run_verify([home], allowed_shim_homes=[home])
+    assert result.returncode == 1, result.stderr + result.stdout
+    record = json.loads(result.stdout)["homes"][0]["router_shims"][0]
+    assert record["ok"] is False
+    assert record["reason"] == "shim-content-mismatch"
+
+
+@pytest.mark.parametrize("mutation", [
+    "set-variable", "set-item-variable", "scoped", "braced", "here-string-decoy",
+    "comment-decoy", "string-decoy", "dot-sourced-dispatch", "alternate-dispatch",
+    "ps-exe", "flags", "args", "exit", "appended-command", "truncation",
+    "whitespace", "lf-newlines", "comment", "bom", "utf16", "same-length",
+    "relative-target", "noncanonical-target",
+])
+def test_verify_install_rejects_every_noncanonical_shim_byte(mutation, tmp_path):
+    home = _verification_home(tmp_path / "home")
+    shim = home / ".claude" / "lib" / "skill-router.ps1"
+    original = shim.read_bytes()
+    text = original.decode("utf-8")
+    target = str(home / "runtime" / "skill-router.ps1")
+    replacements = {
+        "set-variable": text + "Set-Variable targetRouter 'other.ps1'\r\n",
+        "set-item-variable": text + "Set-Item variable:targetRouter 'other.ps1'\r\n",
+        "scoped": text + "$script:targetRouter = 'other.ps1'\r\n",
+        "braced": text + "${targetRouter} = 'other.ps1'\r\n",
+        "here-string-decoy": text + "@'\r\n$targetRouter = 'other.ps1'\r\n'@\r\n",
+        "comment-decoy": text + "# $targetRouter = 'other.ps1'\r\n",
+        "string-decoy": text + '"$targetRouter = ''other.ps1''"\r\n',
+        "dot-sourced-dispatch": text.replace(
+            "& $psExe -NoProfile -NonInteractive -File $targetRouter @args",
+            ". $targetRouter @args"),
+        "alternate-dispatch": text.replace(
+            "& $psExe -NoProfile -NonInteractive -File $targetRouter @args",
+            "powershell -File $targetRouter @args"),
+        "ps-exe": text.replace("(Get-Process -Id $PID).Path", "'powershell'"),
+        "flags": text.replace("-NoProfile", "-NoLogo"),
+        "args": text.replace("$targetRouter @args", "$targetRouter -DryRun"),
+        "exit": text.replace("exit $LASTEXITCODE", "exit 0"),
+        "appended-command": text + "Write-Output 'extra'\r\n",
+        "truncation": text[:-20],
+        "whitespace": text.replace("exit 3", "exit  3"),
+        "lf-newlines": text.replace("\r\n", "\n"),
+        "comment": text.replace("Set-StrictMode", "# changed\r\nSet-StrictMode"),
+        "same-length": text.replace("-NoProfile", "-NoProfyle"),
+        "relative-target": text.replace(target, "runtime\\skill-router.ps1"),
+        "noncanonical-target": text.replace(
+            target, str(home / "runtime" / "." / "skill-router.ps1") + ".\\..\\skill-router.ps1"),
+    }
+    if mutation == "bom":
+        changed = b"\xef\xbb\xbf" + original
+    elif mutation == "utf16":
+        changed = text.encode("utf-16")
+    else:
+        changed = replacements[mutation].encode("utf-8")
+    assert changed != original
+    assert len(changed) < MAX_GENERATED_SHIM_BYTES
+    shim.write_bytes(changed)
+    result = _run_verify([home], allowed_shim_homes=[home])
+    assert result.returncode == 1, result.stderr + result.stdout
+    record = json.loads(result.stdout)["homes"][0]["router_shims"][0]
+    assert record["ok"] is False
+    assert record["reason"] == "shim-content-mismatch"
+    assert record["actual_target"] == "<unknown>"
+
+
+def test_verify_install_rejects_escaped_target_spelling_variation(tmp_path):
+    home = _verification_home(tmp_path / "home's")
+    shim = home / ".claude" / "lib" / "skill-router.ps1"
+    original = shim.read_bytes()
+    changed = original.replace(b"home''s", b"home's")
+    assert changed != original
+    shim.write_bytes(changed)
+    result = _run_verify([home], allowed_shim_homes=[home])
+    assert result.returncode == 1, result.stderr + result.stdout
+    record = json.loads(result.stdout)["homes"][0]["router_shims"][0]
+    assert record["reason"] == "shim-content-mismatch"
+    assert record["actual_target"] == "<unknown>"
+
+
+def test_verify_install_rejects_oversize_shim_before_content_certification(tmp_path):
+    home = _verification_home(tmp_path / "home")
+    shim = home / ".claude" / "lib" / "skill-router.ps1"
+    shim.write_bytes(
+        shim.read_bytes() + b"#" + b"padding" * MAX_GENERATED_SHIM_BYTES)
+    assert shim.stat().st_size > MAX_GENERATED_SHIM_BYTES
+    result = _run_verify([home], allowed_shim_homes=[home])
+    assert result.returncode == 1, result.stderr + result.stdout
+    record = json.loads(result.stdout)["homes"][0]["router_shims"][0]
+    assert record["ok"] is False
+    assert record["reason"] == "shim-content-too-large"
+    assert record["actual_target"] == "<unknown>"
+
+def test_verify_install_intact_schema_2_reports_identity_and_router_target(tmp_path):
+    home = _verification_home(tmp_path / "home", version=2, extra=True)
+    result = _run_verify([home], allowed_shim_homes=[home])
+    assert result.returncode == 0, result.stderr + result.stdout
+    report = json.loads(result.stdout)
+    verified = report["homes"][0]
+    install = verified["installs"][0]
+    assert (install["tag"], install["commit"], install["checksum"]) == (
+        "v3.0.5", "a" * 40, "b" * 64)
+    assert verified["owned"] == 2
+    assert verified["missing"] == []
+    assert verified["changed"] == []
+    assert install["extras"] == [fx.CLAUDE_ROOT + "/operator-notes.txt"]
+    assert verified["router_shims"] == [{
+        "path": (Path(fx.CLAUDE_ROOT).parent / "lib" / "skill-router.ps1").as_posix(),
+        "target": "runtime/skill-router.ps1",
+        "actual_target": "runtime/skill-router.ps1",
+        "ok": True,
+        "reason": "intact",
+    }]
+
+
+@pytest.mark.parametrize("damage", ["changed", "missing"])
+def test_verify_install_owned_file_damage_fails(damage, tmp_path):
+    home = _verification_home(tmp_path / "home")
+    victim = home / Path(fx.CLAUDE_ROOT + "/build-phase/core.md")
+    if damage == "changed":
+        victim.write_bytes(victim.read_bytes() + b"changed\n")
+    else:
+        victim.unlink()
+    result = _run_verify([home], allowed_shim_homes=[home])
+    assert result.returncode != 0
+    verified = json.loads(result.stdout)["homes"][0]
+    assert verified[damage] == [fx.CLAUDE_ROOT + "/build-phase/core.md"]
+    assert verified["ok"] is False
+
+
+def test_verify_install_empty_ownership_bijection_is_valid_but_not_intact(tmp_path):
+    home = _verification_home(tmp_path / "home")
+    for rel in (fx.CLAUDE_ROOT + "/build-phase/SKILL.md",
+                fx.CLAUDE_ROOT + "/build-phase/core.md"):
+        (home / Path(rel)).unlink()
+
+    def mutate(ledger):
+        entry = ledger["installs"]["claude"]
+        entry["owned_files"] = []
+        entry["owned_file_hashes"] = {}
+
+    _mutate_verification_ledger(home, mutate)
+    result = _run_verify([home], allowed_shim_homes=[home])
+    assert result.returncode == 1, result.stderr + result.stdout
+    verified = json.loads(result.stdout)["homes"][0]
+    assert verified["ok"] is False
+    assert verified["owned"] == 0
+    assert verified["installs"][0]["ownership_valid"] is True
+    assert verified["missing"] == [] and verified["changed"] == []
+    assert "installed payload is empty" in verified["warnings"]
+
+
+def test_verify_install_each_provider_requires_nonempty_payload(tmp_path):
+    home = _verification_home(tmp_path / "home")
+    ledger_path = home / fx.LEDGER_NAME
+    ledger = json.loads(ledger_path.read_text(encoding="utf-8"))
+    claude = ledger["installs"]["claude"]
+    for rel in claude["owned_files"]:
+        (home / Path(rel)).unlink()
+    claude["owned_files"] = []
+    claude["owned_file_hashes"] = {}
+
+    codex_rels = [".agents/skills/build-phase/SKILL.md"]
+    codex_path = home / Path(codex_rels[0])
+    codex_path.parent.mkdir(parents=True)
+    codex_path.write_text(fx.generated_skill_md("build-phase", "codex"), encoding="utf-8")
+    codex = dict(claude)
+    codex.update({
+        "provider": "codex",
+        "discovery_subdir": ".agents/skills",
+        "owned_files": codex_rels,
+        "owned_file_hashes": {
+            codex_rels[0]: hashlib.sha256(codex_path.read_bytes()).hexdigest(),
+        },
+        "created_dirs": [".agents/skills", ".agents/skills/build-phase"],
+    })
+    ledger["installs"]["codex"] = codex
+    ledger_path.write_text(json.dumps(ledger, indent=2) + "\n", encoding="utf-8")
+
+    result = _run_verify([home], allowed_shim_homes=[home])
+    assert result.returncode == 1, result.stderr + result.stdout
+    verified = json.loads(result.stdout)["homes"][0]
+    assert verified["owned"] == 1
+    installs = {entry["provider"]: entry for entry in verified["installs"]}
+    assert installs["claude"]["ownership_valid"] is True
+    assert installs["claude"]["owned"] == 0 and installs["codex"]["owned"] == 1
+    assert "installed payload is empty for provider claude" in verified["warnings"]
+
+
+@pytest.mark.parametrize("damage", [
+    "missing", "non-array", "unsafe-path", "duplicate",
+])
+def test_verify_install_malformed_owned_files_fails_closed(damage, tmp_path):
+    home = _verification_home(tmp_path / "home", extra=True)
+
+    def mutate(ledger):
+        entry = ledger["installs"]["claude"]
+        if damage == "missing":
+            entry.pop("owned_files")
+        elif damage == "non-array":
+            entry["owned_files"] = entry["owned_files"][0]
+        elif damage == "unsafe-path":
+            entry["owned_files"] = ["../outside-SECRET.txt"]
+            entry["owned_file_hashes"] = {"../outside-SECRET.txt": "0" * 64}
+        else:
+            rel = entry["owned_files"][0]
+            entry["owned_files"] = [rel, rel]
+            entry["owned_file_hashes"] = {rel: entry["owned_file_hashes"][rel]}
+
+    _mutate_verification_ledger(home, mutate)
+    result = _run_verify([home], allowed_shim_homes=[home])
+    assert result.returncode == 1, result.stderr + result.stdout
+    verified = json.loads(result.stdout)["homes"][0]
+    assert verified["ok"] is False
+    assert verified["owned"] == 0
+    assert verified["extras"] == []
+    assert verified["installs"][0]["ownership_valid"] is False
+    assert "malformed ownership record for provider claude" in verified["warnings"]
+    assert "outside-SECRET" not in result.stdout
+
+
+@pytest.mark.parametrize("damage", [
+    "map-missing", "map-scalar", "key-missing", "key-extra", "key-malformed",
+    "value-malformed",
+])
+def test_verify_install_non_bijective_or_malformed_hash_map_fails_closed(damage, tmp_path):
+    home = _verification_home(tmp_path / "home", extra=True)
+
+    def mutate(ledger):
+        entry = ledger["installs"]["claude"]
+        hashes = entry["owned_file_hashes"]
+        first = entry["owned_files"][0]
+        if damage == "map-missing":
+            entry.pop("owned_file_hashes")
+        elif damage == "map-scalar":
+            entry["owned_file_hashes"] = "not-an-object"
+        elif damage == "key-missing":
+            hashes.pop(first)
+        elif damage == "key-extra":
+            hashes[fx.CLAUDE_ROOT + "/SECRET-extra.txt"] = "0" * 64
+        elif damage == "key-malformed":
+            value = hashes.pop(first)
+            hashes[first + "\nSECRET"] = value
+        else:
+            hashes[first] = "A" * 64
+
+    _mutate_verification_ledger(home, mutate)
+    result = _run_verify([home], allowed_shim_homes=[home])
+    assert result.returncode == 1, result.stderr + result.stdout
+    verified = json.loads(result.stdout)["homes"][0]
+    assert verified["ok"] is False
+    assert verified["owned"] == 0
+    assert verified["extras"] == []
+    assert verified["installs"][0]["ownership_valid"] is False
+    assert "SECRET" not in result.stdout
+
+
+@pytest.mark.parametrize("field,value", [
+    ("provider", "codex"),
+    ("provider", "CLAUDE"),
+    ("discovery_subdir", ".agents/skills"),
+    ("discovery_subdir", ".claude/skills/"),
+])
+def test_verify_install_mismatched_entry_metadata_fails_closed(field, value, tmp_path):
+    home = _verification_home(tmp_path / "home")
+
+    def mutate(ledger):
+        ledger["installs"]["claude"][field] = value
+
+    _mutate_verification_ledger(home, mutate)
+    result = _run_verify([home], allowed_shim_homes=[home])
+    assert result.returncode == 1, result.stderr + result.stdout
+    verified = json.loads(result.stdout)["homes"][0]
+    assert verified["ok"] is False
+    assert verified["owned"] == 0
+    assert verified["installs"][0]["ownership_valid"] is False
+    assert "malformed ownership record for provider claude" in verified["warnings"]
+
+
+def test_verify_install_rejects_compatibility_record_target_mismatch(tmp_path):
+    home = _verification_home(tmp_path / "home")
+    recorded_target = home / "runtime" / "other-router.ps1"
+    recorded_target.write_text("# other\n", encoding="utf-8")
+
+    def mutate(ledger):
+        ledger["router_shims"][0]["target"] = str(recorded_target)
+
+    _mutate_verification_ledger(home, mutate)
+    result = _run_verify([home], allowed_shim_homes=[home])
+    assert result.returncode == 1, result.stderr + result.stdout
+    record = json.loads(result.stdout)["homes"][0]["router_shims"][0]
+    assert record == {
+        "path": (Path(fx.CLAUDE_ROOT).parent / "lib" / "skill-router.ps1").as_posix(),
+        "target": "runtime/other-router.ps1",
+        "actual_target": "<unknown>",
+        "ok": False,
+        "reason": "unexpected-target",
+    }
+
+
+def test_verify_install_never_hashes_owned_path_through_external_junction(tmp_path):
+    home = _verification_home(tmp_path / "home")
+    external = tmp_path / "external"
+    external.mkdir()
+    external_file = external / "core.md"
+    external_file.write_text("outside bytes that match the ledger\n", encoding="utf-8")
+    link = home / Path(fx.CLAUDE_ROOT) / "escape"
+    if not _make_junction(link, external):
+        pytest.skip("junction creation is not available")
+    rel = fx.CLAUDE_ROOT + "/escape/core.md"
+    expected = hashlib.sha256(external_file.read_bytes()).hexdigest()
+
+    def mutate(ledger):
+        entry = ledger["installs"]["claude"]
+        entry["owned_files"] = [rel]
+        entry["owned_file_hashes"] = {rel: expected}
+
+    _mutate_verification_ledger(home, mutate)
+    result = _run_verify([home], allowed_shim_homes=[home])
+    assert result.returncode == 1, result.stderr + result.stdout
+    verified = json.loads(result.stdout)["homes"][0]
+    assert verified["missing"] == []
+    assert verified["changed"] == [rel]
+    assert verified["reparses"] == [fx.CLAUDE_ROOT + "/escape", rel]
+    assert verified["ok"] is False
+
+
+def test_verify_install_owned_leaf_symlink_is_drift_even_when_bytes_match(tmp_path):
+    home = _verification_home(tmp_path / "home")
+    victim = home / Path(fx.CLAUDE_ROOT + "/build-phase/core.md")
+    external = tmp_path / "outside-core.md"
+    external.write_bytes(victim.read_bytes())
+    victim.unlink()
+    try:
+        victim.symlink_to(external)
+    except OSError as exc:
+        pytest.skip(f"file symlink creation is not available: {exc}")
+    result = _run_verify([home], allowed_shim_homes=[home])
+    assert result.returncode == 1, result.stderr + result.stdout
+    verified = json.loads(result.stdout)["homes"][0]
+    rel = fx.CLAUDE_ROOT + "/build-phase/core.md"
+    assert rel in verified["changed"]
+    assert rel in verified["reparses"]
+
+
+def test_verify_install_reparse_extra_is_reported_without_traversal(tmp_path):
+    home = _verification_home(tmp_path / "home")
+    external = tmp_path / "external-extra"
+    external.mkdir()
+    (external / "SECRET.txt").write_text("not reportable\n", encoding="utf-8")
+    link = home / Path(fx.CLAUDE_ROOT) / "linked-extra"
+    if not _make_junction(link, external):
+        pytest.skip("junction creation is not available")
+    result = _run_verify([home], allowed_shim_homes=[home])
+    assert result.returncode == 1, result.stderr + result.stdout
+    verified = json.loads(result.stdout)["homes"][0]
+    rel = fx.CLAUDE_ROOT + "/linked-extra"
+    assert rel in verified["extras"] and rel in verified["reparses"]
+    assert "SECRET.txt" not in result.stdout
+
+
+def test_verify_install_unknown_provider_key_fails_closed(tmp_path):
+    home = _verification_home(tmp_path / "home")
+
+    def mutate(ledger):
+        ledger["installs"]["future-provider"] = ledger["installs"]["claude"].copy()
+
+    _mutate_verification_ledger(home, mutate)
+    result = _run_verify([home], allowed_shim_homes=[home])
+    assert result.returncode == 1, result.stderr + result.stdout
+    verified = json.loads(result.stdout)["homes"][0]
+    assert verified["ok"] is False
+    assert "unknown provider key(s)" in " ".join(verified["warnings"])
+    assert "future-provider" not in result.stdout
+
+
+@pytest.mark.parametrize("invalid_tag", [
+    "v01.2.3", "v1.02.3", "v1.2.03", "v1.2.3-01", "v1.2.3+bad..meta",
+])
+def test_verify_install_release_tag_uses_strict_release_semver(invalid_tag, tmp_path):
+    home = _verification_home(tmp_path / "home")
+    _mutate_verification_ledger(
+        home, lambda ledger: ledger["installs"]["claude"].update(release_tag=invalid_tag))
+    result = _run_verify([home], allowed_shim_homes=[home])
+    assert result.returncode == 1, result.stderr + result.stdout
+    install = json.loads(result.stdout)["homes"][0]["installs"][0]
+    assert install["tag"] == "unknown"
+
+
+@pytest.mark.parametrize("field,value", [
+    ("installed_at_utc", None),
+    ("installed_at_utc", "2026-02-31T12:34:56.000Z"),
+    ("installer_version", None),
+    ("installer_version", "02"),
+])
+def test_verify_install_required_schema_2_producer_identity(field, value, tmp_path):
+    home = _verification_home(tmp_path / "home")
+
+    def mutate(ledger):
+        entry = ledger["installs"]["claude"]
+        if value is None:
+            entry.pop(field)
+        else:
+            entry[field] = value
+
+    _mutate_verification_ledger(home, mutate)
+    result = _run_verify([home], allowed_shim_homes=[home])
+    assert result.returncode == 1, result.stderr + result.stdout
+    verified = json.loads(result.stdout)["homes"][0]
+    assert verified["ok"] is False
+    assert "malformed release identity for provider claude" in verified["warnings"]
+
+
+def test_verify_install_schema_2_accepts_unknown_producer_compatibility_values(tmp_path):
+    home = _verification_home(tmp_path / "home")
+
+    def mutate(ledger):
+        entry = ledger["installs"]["claude"]
+        entry["installed_at_utc"] = "unknown"
+        entry["installer_version"] = "unknown"
+
+    _mutate_verification_ledger(home, mutate)
+    result = _run_verify([home], allowed_shim_homes=[home])
+    assert result.returncode == 0, result.stderr + result.stdout
+    assert json.loads(result.stdout)["homes"][0]["ok"] is True
+
+
+def test_verify_install_never_follows_reparse_ledger_leaf(tmp_path):
+    home = _verification_home(tmp_path / "home")
+    ledger_path = home / fx.LEDGER_NAME
+    external = tmp_path / "external-ledger.json"
+    external.write_bytes(ledger_path.read_bytes())
+    ledger_path.unlink()
+    try:
+        ledger_path.symlink_to(external)
+    except OSError as exc:
+        pytest.skip(f"file symlink creation is not available: {exc}")
+    result = _run_verify([home], allowed_shim_homes=[home])
+    assert result.returncode == 1, result.stderr + result.stdout
+    verified = json.loads(result.stdout)["homes"][0]
+    assert verified["installs"] == []
+    assert "install ledger absent or corrupt" in verified["warnings"]
+
+
+def test_verify_install_junction_backed_home_uses_one_canonical_root(tmp_path):
+    real_home = _verification_home(tmp_path / "real-home")
+    alias = tmp_path / "home-alias"
+    if not _make_junction(alias, real_home):
+        pytest.skip("junction creation is not available")
+    result = _run_verify([alias], allowed_shim_homes=[real_home])
+    assert result.returncode == 0, result.stderr + result.stdout
+    verified = json.loads(result.stdout)["homes"][0]
+    assert verified["ok"] is True
+    assert verified["missing"] == [] and verified["changed"] == []
+
+
+def test_verify_install_schema_1_warns_identity_unknown_and_passes(tmp_path):
+    home = _verification_home(tmp_path / "home", version=1)
+    result = _run_verify([home], fmt="text", allowed_shim_homes=[home])
+    assert result.returncode == 0, result.stderr + result.stdout
+    assert "WARNING: identity unknown" in result.stdout
+    assert "tag=unknown commit=unknown checksum=unknown" in result.stdout
+
+
+def test_verify_install_multiple_homes_is_deterministic_and_aggregates_failure(tmp_path):
+    intact = _verification_home(tmp_path / "intact")
+    changed = _verification_home(tmp_path / "changed")
+    victim = changed / Path(fx.CLAUDE_ROOT + "/build-phase/SKILL.md")
+    victim.write_bytes(victim.read_bytes() + b"drift\n")
+    result = _run_verify([intact, changed],
+                         allowed_shim_homes=[intact, changed])
+    assert result.returncode != 0, result.stderr + result.stdout
+    homes = json.loads(result.stdout)["homes"]
+    assert [item["home_index"] for item in homes] == [1, 2]
+    assert [item["ok"] for item in homes] == [True, False]
+
+
+def test_verify_install_unsupported_string_version_does_not_abort_later_home(tmp_path):
+    unsupported = _verification_home(tmp_path / "unsupported")
+    intact = _verification_home(tmp_path / "intact")
+    _mutate_verification_ledger(
+        unsupported, lambda ledger: ledger.update(ledger_version="bogus\nSECRET"))
+    result = _run_verify([unsupported, intact],
+                         allowed_shim_homes=[unsupported, intact])
+    assert result.returncode == 1, result.stderr + result.stdout
+    assert "bogus" not in result.stdout and "SECRET" not in result.stdout
+    homes = json.loads(result.stdout)["homes"]
+    assert [item["home_index"] for item in homes] == [1, 2]
+    assert homes[0]["ledger_version"] is None
+    assert homes[0]["ok"] is False
+    assert homes[1]["ledger_version"] == 2
+    assert homes[1]["ok"] is True
+
+
+def test_verify_install_invalid_home_exit_2_takes_precedence_over_drift(tmp_path):
+    drift = _verification_home(tmp_path / "drift")
+    victim = drift / Path(fx.CLAUDE_ROOT + "/build-phase/core.md")
+    victim.write_bytes(victim.read_bytes() + b"drift\n")
+    drift_only = _run_verify([drift], allowed_shim_homes=[drift])
+    assert drift_only.returncode == 1, drift_only.stderr + drift_only.stdout
+
+    missing = tmp_path / "does-not-exist"
+    combined = _run_verify([missing, drift])
+    assert combined.returncode == 2, combined.stderr + combined.stdout
+    homes = json.loads(combined.stdout)["homes"]
+    assert [item["home_index"] for item in homes] == [1, 2]
+    assert homes[0]["input_error"] is True and homes[0]["ok"] is False
+    assert homes[1]["input_error"] is False and homes[1]["ok"] is False
+
+
+def test_verify_install_non_directory_home_exits_2(tmp_path):
+    not_a_directory = tmp_path / "home-file"
+    not_a_directory.write_text("not a home\n", encoding="utf-8")
+    result = _run_verify([not_a_directory])
+    assert result.returncode == 2, result.stderr + result.stdout
+    verified = json.loads(result.stdout)["homes"][0]
+    assert verified["input_error"] is True
+    assert verified["consumer_home"] == "."
+
+
+def test_verify_install_is_byte_and_tree_read_only(tmp_path):
+    first = _verification_home(tmp_path / "first", extra=True)
+    second = _verification_home(tmp_path / "second", version=1)
+    before = {"first": _tree_digest(first), "second": _tree_digest(second)}
+    result = _run_verify([first, second], fmt="text",
+                         allowed_shim_homes=[first, second])
+    assert result.returncode == 0, result.stderr + result.stdout
+    assert before == {"first": _tree_digest(first), "second": _tree_digest(second)}
 
 
 # --------------------------------------------------------------------------- #

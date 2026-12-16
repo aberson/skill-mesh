@@ -30,6 +30,31 @@
       - the install ledger state (absent | valid | corrupt; provider names only);
       - the router path, version, and classification (canonical | legacy | absent).
 
+    -VerifyInstall switches to installed-release verification. It accepts one or
+    more -TargetHome values, reads each schema 1 or 2 ownership ledger, and reports
+    release identity, owned/missing/changed/extra files, and recorded router-shim
+    targets. Missing or changed owned files make the aggregate exit nonzero. Schema
+    1 has no release identity, so it warns "identity unknown" without failing an
+    otherwise intact install.
+
+    Windows PowerShell 5.1 cannot bind two repeatable array parameters through
+    powershell -File. The public multi-list spelling therefore uses the existing
+    remaining-argument seam, with a repeatable named token for trusted shim homes:
+
+      powershell -File tools\inspect-host-install.ps1 -VerifyInstall -Format json `
+        C:\target-one C:\target-two `
+        AllowedRouterShimHome=C:\project-one `
+        AllowedRouterShimHome=C:\project-two
+
+    Raw remaining arguments are target homes. Each exact, case-sensitive
+    `AllowedRouterShimHome=<absolute path>` token supplies one verifier-trusted
+    router-shim home. The ledger and shim never add to this allowlist. A recorded
+    shim fails closed unless its literal path is exactly
+    <allowed-home>/.claude/lib/skill-router.ps1, its compatibility record names
+    <target-home>/runtime/skill-router.ps1, and every shim byte equals the producer's
+    render for that trusted target. The token is repeatable and paths are not
+    delimiter-split, so spaces, commas, and semicolons remain data.
+
     GENERATED-CANDIDATE EVIDENCE = FILE-CONTENT PROVENANCE. The report's stable
     `owned` field means the bounded file head matches an emitter-valid generated-header
     shape. It does not mean the inspector consulted the ledger, and it proves neither
@@ -107,8 +132,9 @@
     guarantee is that no name can carry an absolute path, exceed its cap, or inject
     separators/control characters -- not that path text is suppressed.
 
-    -Home is REQUIRED. Exit 0 on success; nonzero (2) when -Home is missing,
-    unreadable, or not a directory. The command NEVER prompts.
+    -Home is REQUIRED (one value normally; one or more with -VerifyInstall). Exit 0
+    on success; nonzero (2) when -Home is missing, unreadable, or not a directory.
+    The command NEVER prompts.
 
     ASCII-only, no BOM (PowerShell 5.1 reads a no-BOM .ps1 as ANSI/cp1252).
 #>
@@ -119,12 +145,15 @@ param(
     # in an interactive host, and this command must NEVER prompt. Missing -Home is
     # validated manually below and exits 2.
     [Alias('Home', 'Destination')]
-    [string]$TargetHome = '',
+    [Parameter(Position = 0, ValueFromRemainingArguments = $true)]
+    [string[]]$TargetHome = @(),
 
     [ValidateSet('text', 'json')]
     [string]$Format = 'text',
 
-    [switch]$AbsolutePaths
+    [switch]$AbsolutePaths,
+
+    [switch]$VerifyInstall
 )
 
 Set-StrictMode -Version Latest
@@ -136,6 +165,8 @@ $TOOLS_DIR = $PSScriptRoot
 $REPO_ROOT = Split-Path -Parent $TOOLS_DIR
 $PROVENANCE = Join-Path $TOOLS_DIR 'skill-mesh-provenance.ps1'
 $DISCOVERY = Join-Path $TOOLS_DIR 'skill-mesh-discovery.ps1'
+$PATH_GUARD = Join-Path $REPO_ROOT 'runtime\path-guard.ps1'
+$ROUTER_SHIM_RENDERER = Join-Path $TOOLS_DIR 'skill-mesh-router-shim.ps1'
 $MANIFEST_REL = 'config/skill-manifest.json'
 $MANIFEST_PATH = Join-Path $REPO_ROOT 'config\skill-manifest.json'
 
@@ -146,6 +177,13 @@ $MANIFEST_PATH = Join-Path $REPO_ROOT 'config\skill-manifest.json'
 # hand-mirrored here from the installer; that duplicate-shape-constant now has ONE
 # owner (see tools/skill-mesh-discovery.ps1 for the rationale).
 . $DISCOVERY
+# Verification must not follow a ledger-controlled path through a junction or
+# symlink outside the consumer home. The shared guard resolves every existing
+# component before any candidate file is opened.
+. $PATH_GUARD
+# The producer owns the complete generated artifact. Verification renders the
+# expected bytes from trusted invocation state and never decodes untrusted shim bytes.
+. $ROUTER_SHIM_RENDERER
 
 # HostInstallReport v2 added `shared-payload` to the closed eligibility vocabulary
 # and let a generated-header-candidate `_shared` entry contribute one to `owned_count`. Both
@@ -175,6 +213,7 @@ $LEDGER_NAME = '.skill-mesh-install.json'
 $SHARED_DIR_NAME = '_shared'
 $LEGACY_ROUTER_REL = '.claude/lib/skill-router.ps1'
 $CANONICAL_ROUTER_REL = 'runtime/skill-router.ps1'
+$MAX_GENERATED_SHIM_BYTES = 12 * 1024
 $LEDGER_VERSIONS_SUPPORTED = @(1, 2)
 
 # -- Error helper -------------------------------------------------------------
@@ -204,6 +243,32 @@ function Read-Head([string]$absPath, [int]$maxBytes = 8192) {
 function Get-HeadTextSafe([string]$absPath) {
     if (-not (Test-Path -LiteralPath $absPath -PathType Leaf)) { return '' }
     try { return (Read-Head $absPath 8192) } catch { return '' }
+}
+
+function Read-BoundedBytes([string]$absPath, [int]$maxBytes) {
+    # Open once, check the byte length before reading, and consume that whole
+    # bounded file. The generated router shim is small; a larger file is not a
+    # generated-shim candidate and must never be certified from a prefix.
+    $fs = [System.IO.File]::OpenRead($absPath)
+    try {
+        if ($fs.Length -gt $maxBytes) {
+            return [PSCustomObject]@{ oversized = $true; bytes = $null }
+        }
+        $length = [int]$fs.Length
+        $buffer = New-Object byte[] $length
+        $offset = 0
+        while ($offset -lt $length) {
+            $read = $fs.Read($buffer, $offset, $length - $offset)
+            if ($read -le 0) { break }
+            $offset += $read
+        }
+        return [PSCustomObject]@{
+            oversized = $false
+            bytes = [byte[]]$buffer
+        }
+    } finally {
+        $fs.Close()
+    }
 }
 
 function Test-HeadOwned([string]$headText) {
@@ -590,10 +655,635 @@ function Get-RouterInfo {
     }
 }
 
+# -- Installed-release verification ------------------------------------------
+
+function Get-ObjectField($object, [string]$name, $default = $null) {
+    if ($null -eq $object) { return $default }
+    $property = $object.PSObject.Properties[$name]
+    if ($null -eq $property) { return $default }
+    return $property.Value
+}
+
+function Get-ObjectFieldShape($object, [string]$name) {
+    # Preserve JSON container identity. A normal function return enumerates arrays,
+    # collapsing [] to null and ["x"] to a scalar on Windows PowerShell 5.1.
+    if ($null -eq $object) { return ,$null }
+    $property = $object.PSObject.Properties[$name]
+    if ($null -eq $property) { return ,$null }
+    return ,$property.Value
+}
+
+function Get-FileSha256([string]$path) {
+    $stream = [System.IO.File]::Open($path, [System.IO.FileMode]::Open,
+        [System.IO.FileAccess]::Read, [System.IO.FileShare]::Read)
+    try {
+        $sha = [System.Security.Cryptography.SHA256]::Create()
+        try { return (($sha.ComputeHash($stream) | ForEach-Object { $_.ToString('x2') }) -join '') }
+        finally { $sha.Dispose() }
+    } finally {
+        $stream.Dispose()
+    }
+}
+
+function Format-VerificationRelativePath([string]$rel) {
+    if ([string]::IsNullOrWhiteSpace($rel) -or $rel -match '[\x00-\x1f\x7f]') { return '<invalid>' }
+    $segments = @(($rel -replace '\\', '/') -split '/')
+    return (($segments | ForEach-Object { Get-SafeLabel $_ }) -join '/')
+}
+
+function Get-SafeVerificationIdentity($entry, [string]$field, [string]$pattern) {
+    $value = [string](Get-ObjectField $entry $field 'unknown')
+    if ($value -cmatch $pattern) { return $value }
+    return 'unknown'
+}
+
+function Test-VerificationIdentity($entry, [string]$field, [string]$pattern) {
+    $value = Get-ObjectField $entry $field $null
+    return ($value -is [string] -and
+        (([string]$value -ceq 'unknown') -or ([string]$value -cmatch $pattern)))
+}
+
+function Test-VerificationTimestamp($entry) {
+    $property = $entry.PSObject.Properties['installed_at_utc']
+    if ($null -eq $property -or -not ($property.Value -is [string])) { return $false }
+    if ([string]$property.Value -ceq 'unknown') { return $true }
+    $parsed = [DateTime]::MinValue
+    return [DateTime]::TryParseExact(
+        [string]$property.Value,
+        'yyyy-MM-ddTHH:mm:ss.fffZ',
+        [Globalization.CultureInfo]::InvariantCulture,
+        ([Globalization.DateTimeStyles]::AssumeUniversal -bor
+         [Globalization.DateTimeStyles]::AdjustToUniversal),
+        [ref]$parsed)
+}
+
+function Test-SafeOwnedRelativePath([string]$rel, [string]$expectedRoot) {
+    if ([string]::IsNullOrWhiteSpace($rel) -or $rel.Length -gt 4096 -or
+        $rel -match '[\\:<>"|?*\x00-\x1f\x7f]' -or $rel.Contains('//')) { return $false }
+    try { if ([System.IO.Path]::IsPathRooted($rel)) { return $false } } catch { return $false }
+    $segments = @($rel.Split('/'))
+    if ($segments.Count -lt 2) { return $false }
+    foreach ($segment in $segments) {
+        if ([string]::IsNullOrEmpty($segment) -or $segment -eq '.' -or $segment -eq '..' -or
+            $segment.EndsWith('.', [System.StringComparison]::Ordinal) -or
+            $segment.EndsWith(' ', [System.StringComparison]::Ordinal)) { return $false }
+    }
+    return $rel.StartsWith($expectedRoot.TrimEnd('/') + '/', [System.StringComparison]::Ordinal)
+}
+
+function Get-ValidVerificationOwnership($entry, [string]$expectedProvider, [string]$expectedRoot) {
+    # Verification authority is all-or-nothing. A partial map cannot be treated as
+    # a zero-owned clean install, and no path is resolved or opened until the full
+    # owned_files <-> owned_file_hashes bijection has passed.
+    if ($null -eq $entry -or -not ($entry -is [System.Management.Automation.PSCustomObject])) {
+        return $null
+    }
+    if ([string](Get-ObjectField $entry 'provider' '') -cne $expectedProvider -or
+        [string](Get-ObjectField $entry 'discovery_subdir' '') -cne $expectedRoot) {
+        return $null
+    }
+    $ownedShape = Get-ObjectFieldShape $entry 'owned_files'
+    $hashShape = Get-ObjectFieldShape $entry 'owned_file_hashes'
+    if ($null -eq $ownedShape -or -not ($ownedShape -is [System.Array]) -or
+        $null -eq $hashShape -or -not ($hashShape -is [System.Management.Automation.PSCustomObject])) {
+        return $null
+    }
+    $properties = @($hashShape.PSObject.Properties)
+    if ($properties.Count -ne $ownedShape.Count) { return $null }
+    $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($relObject in $ownedShape) {
+        if (-not ($relObject -is [string])) { return $null }
+        $rel = [string]$relObject
+        if (-not (Test-SafeOwnedRelativePath $rel $expectedRoot) -or -not $seen.Add($rel)) { return $null }
+        $property = $hashShape.PSObject.Properties[$rel]
+        if ($null -eq $property -or ([string]$property.Name) -cne $rel -or
+            -not ($property.Value -is [string]) -or ([string]$property.Value) -cnotmatch '^[0-9a-f]{64}$') {
+            return $null
+        }
+    }
+    foreach ($property in $properties) {
+        if (-not $seen.Contains([string]$property.Name)) { return $null }
+    }
+    return [PSCustomObject]@{ owned = @($ownedShape); hashes = $hashShape }
+}
+
+function Get-LiteralOwnedPathState([string]$homeReal, [string]$rel, [string]$expectedRoot) {
+    # Canonicalize the home once, then walk the ledger's literal spelling. Matching
+    # bytes reached through a reparse point are still path drift.
+    if (-not (Test-SafeOwnedRelativePath $rel $expectedRoot)) {
+        return [PSCustomObject]@{ state = 'invalid'; path = $null }
+    }
+    $current = $homeReal
+    $segments = @($rel.Split('/'))
+    for ($i = 0; $i -lt $segments.Count; $i++) {
+        $current = [System.IO.Path]::Combine($current, [string]$segments[$i])
+        try { $attributes = [System.IO.File]::GetAttributes($current) }
+        catch { return [PSCustomObject]@{ state = 'missing'; path = $null } }
+        if (($attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+            return [PSCustomObject]@{ state = 'reparse'; path = $null }
+        }
+        $isDirectory = ($attributes -band [System.IO.FileAttributes]::Directory) -ne 0
+        if (($i -lt $segments.Count - 1 -and -not $isDirectory) -or
+            ($i -eq $segments.Count - 1 -and $isDirectory)) {
+            return [PSCustomObject]@{ state = 'missing'; path = $null }
+        }
+    }
+    $full = [System.IO.Path]::GetFullPath($current)
+    $root = [System.IO.Path]::GetFullPath(
+        (Join-Path $homeReal ($expectedRoot -replace '/', '\'))).TrimEnd('\', '/')
+    if (-not (Test-PathUnderRoot -Candidate $full -Root $root)) {
+        return [PSCustomObject]@{ state = 'invalid'; path = $null }
+    }
+    return [PSCustomObject]@{ state = 'file'; path = $full }
+}
+
+function Get-VerificationTreeState([string]$homeReal, [string]$rootRel, $ownedSet) {
+    # Reparse entries are reportable objects, never traversal edges.
+    $rootAbs = Join-Path $homeReal ($rootRel -replace '/', '\')
+    $walk = $homeReal
+    foreach ($segment in @($rootRel.Split('/'))) {
+        $walk = [System.IO.Path]::Combine($walk, $segment)
+        try { $attributes = [System.IO.File]::GetAttributes($walk) } catch {
+            return [PSCustomObject]@{ extras = @(); reparses = @() }
+        }
+        if (($attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+            $shown = $walk.Substring($homeReal.Length).TrimStart('\', '/') -replace '\\', '/'
+            return [PSCustomObject]@{ extras = @($shown); reparses = @($shown) }
+        }
+        if (($attributes -band [System.IO.FileAttributes]::Directory) -eq 0) {
+            return [PSCustomObject]@{ extras = @(); reparses = @() }
+        }
+    }
+    $extras = @()
+    $reparses = @()
+    $pending = New-Object System.Collections.Generic.Stack[string]
+    $pending.Push($rootAbs)
+    while ($pending.Count -gt 0) {
+        $directory = $pending.Pop()
+        foreach ($child in @(Get-ChildItem -LiteralPath $directory -Force -ErrorAction SilentlyContinue)) {
+            $rel = $child.FullName.Substring($homeReal.Length).TrimStart('\', '/') -replace '\\', '/'
+            if (($child.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+                $reparses += $rel
+                if (-not $ownedSet.Contains($rel)) { $extras += $rel }
+                continue
+            }
+            if ($child.PSIsContainer) { $pending.Push($child.FullName); continue }
+            if (-not $ownedSet.Contains($rel)) { $extras += $rel }
+        }
+    }
+    return [PSCustomObject]@{
+        extras = @($extras | Sort-Object -Unique)
+        reparses = @($reparses | Sort-Object -Unique)
+    }
+}
+
+function Format-RecordedShimPath([string]$value) {
+    if ([string]::IsNullOrWhiteSpace($value) -or $value.Length -gt 1024 -or
+        $value -match '[\x00-\x1f\x7f]') { return '<invalid>' }
+    try { $full = [System.IO.Path]::GetFullPath($value) } catch { return '<invalid>' }
+    return (Format-LinkTargetPath $full)
+}
+
+function Get-LiteralAbsolutePathState([string]$value, [string]$leafKind) {
+    # Walk the literal spelling from its filesystem root. GetAttributes observes a
+    # reparse entry without opening its target; no file read occurs until every
+    # existing component has passed this walk.
+    try { $full = [System.IO.Path]::GetFullPath($value) } catch {
+        return [PSCustomObject]@{ ok = $false; path = $null; reason = 'invalid-path' }
+    }
+    if (-not [System.IO.Path]::IsPathRooted($full)) {
+        return [PSCustomObject]@{ ok = $false; path = $null; reason = 'invalid-path' }
+    }
+    $root = [System.IO.Path]::GetPathRoot($full)
+    $current = $root
+    $segments = @($full.Substring($root.Length).Split(
+        [char[]]@('\', '/'), [System.StringSplitOptions]::RemoveEmptyEntries))
+    for ($i = 0; $i -lt $segments.Count; $i++) {
+        $current = [System.IO.Path]::Combine($current, [string]$segments[$i])
+        try { $attributes = [System.IO.File]::GetAttributes($current) } catch {
+            return [PSCustomObject]@{ ok = $false; path = $full; reason = 'missing-or-unreadable' }
+        }
+        if (($attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+            return [PSCustomObject]@{ ok = $false; path = $full; reason = 'reparse' }
+        }
+        $isDirectory = (($attributes -band [System.IO.FileAttributes]::Directory) -ne 0)
+        if ($i -lt $segments.Count - 1 -and -not $isDirectory) {
+            return [PSCustomObject]@{ ok = $false; path = $full; reason = 'non-directory-parent' }
+        }
+        if ($i -eq $segments.Count - 1 -and
+            (($leafKind -ceq 'file' -and $isDirectory) -or
+             ($leafKind -ceq 'directory' -and -not $isDirectory))) {
+            return [PSCustomObject]@{ ok = $false; path = $full; reason = 'wrong-leaf-kind' }
+        }
+    }
+    return [PSCustomObject]@{ ok = $true; path = $full; reason = 'intact' }
+}
+
+function Get-RouterShimRecords($ledger, $entries, [string]$targetHome,
+        [string[]]$allowedShimHomes) {
+    # Step 16 adds router_shims. Accept it at ledger or install-entry scope so this
+    # earlier reader remains defensive while that writer is finalized.
+    $records = @()
+    $valid = $true
+    $sources = @($ledger) + @($entries)
+    foreach ($source in $sources) {
+        $shimProperty = $source.PSObject.Properties['router_shims']
+        if ($null -eq $shimProperty) { continue }
+        $shimShape = Get-ObjectFieldShape $source 'router_shims'
+        if ($null -eq $shimShape -or -not ($shimShape -is [System.Array])) {
+            $valid = $false
+            continue
+        }
+        foreach ($shim in @($shimShape)) {
+            $path = [string](Get-ObjectField $shim 'path' '')
+            $target = [string](Get-ObjectField $shim 'target' '')
+            $recordedPathText = $path
+            $recordedTargetText = $target
+            $recordOk = $true
+            $reason = 'intact'
+            $actualTarget = $null
+            if ([string]::IsNullOrWhiteSpace($path) -or [string]::IsNullOrWhiteSpace($target) -or
+                $path.Length -gt 1024 -or $target.Length -gt 1024 -or
+                $path -match '[\x00-\x1f\x7f]' -or $target -match '[\x00-\x1f\x7f]') {
+                $recordOk = $false
+                $reason = 'malformed-record'
+            }
+            try {
+                if ($recordOk -and (-not [System.IO.Path]::IsPathRooted($path) -or
+                    -not [System.IO.Path]::IsPathRooted($target))) { throw 'not rooted' }
+                if ($recordOk) {
+                    $path = [System.IO.Path]::GetFullPath($path)
+                    $target = [System.IO.Path]::GetFullPath($target)
+                    if (-not $recordedPathText.Equals($path,
+                            [System.StringComparison]::OrdinalIgnoreCase) -or
+                        -not $recordedTargetText.Equals($target,
+                            [System.StringComparison]::OrdinalIgnoreCase)) {
+                        $recordOk = $false
+                        $reason = 'noncanonical-record'
+                    }
+                }
+            } catch {
+                $recordOk = $false
+                $reason = 'malformed-record'
+            }
+            $expectedTarget = [System.IO.Path]::GetFullPath(
+                (Join-Path $targetHome ($CANONICAL_ROUTER_REL -replace '/', '\')))
+            $matchingHome = $null
+            if ($recordOk) {
+                foreach ($allowedHome in $allowedShimHomes) {
+                    $expectedShim = [System.IO.Path]::GetFullPath(
+                        (Join-Path $allowedHome ($LEGACY_ROUTER_REL -replace '/', '\')))
+                    if ($path.Equals($expectedShim, [System.StringComparison]::OrdinalIgnoreCase)) {
+                        $matchingHome = $allowedHome
+                        break
+                    }
+                }
+                if ($null -eq $matchingHome) {
+                    $recordOk = $false
+                    $reason = 'untrusted-shim-path'
+                } elseif (-not $target.Equals($expectedTarget,
+                    [System.StringComparison]::OrdinalIgnoreCase)) {
+                    $recordOk = $false
+                    $reason = 'unexpected-target'
+                }
+            }
+            if ($recordOk) {
+                $shimState = Get-LiteralAbsolutePathState $path 'file'
+                $targetState = Get-LiteralAbsolutePathState $expectedTarget 'file'
+                if (-not $shimState.ok) {
+                    $recordOk = $false
+                    $reason = 'shim-path-not-literal'
+                } elseif (-not $targetState.ok) {
+                    $recordOk = $false
+                    $reason = 'target-path-not-literal'
+                }
+            }
+            if ($recordOk) {
+                try {
+                    $shimContent = Read-BoundedBytes $path $MAX_GENERATED_SHIM_BYTES
+                    if ($shimContent.oversized) {
+                        $recordOk = $false
+                        $reason = 'shim-content-too-large'
+                    } else {
+                        $expectedArtifact = New-SkillMeshRouterShimArtifact `
+                            -TargetRouter $expectedTarget
+                        $actualBytes = [byte[]]$shimContent.bytes
+                        $expectedBytes = [byte[]]$expectedArtifact.Bytes
+                        $sameBytes = ($actualBytes.Length -eq $expectedBytes.Length)
+                        if ($sameBytes) {
+                            for ($byteIndex = 0; $byteIndex -lt $actualBytes.Length; $byteIndex++) {
+                                if ($actualBytes[$byteIndex] -ne $expectedBytes[$byteIndex]) {
+                                    $sameBytes = $false
+                                    break
+                                }
+                            }
+                        }
+                        if (-not $sameBytes) {
+                            $recordOk = $false
+                            $reason = 'shim-content-mismatch'
+                        } else {
+                            $actualTarget = $expectedArtifact.TargetRouter
+                        }
+                    }
+                } catch {
+                    $recordOk = $false
+                    if ($reason -eq 'intact') { $reason = 'target-missing-or-unreadable' }
+                }
+            }
+            if (-not $recordOk) { $valid = $false }
+            $records += [PSCustomObject]@{
+                path = Format-RecordedShimPath $path
+                target = Format-RecordedShimPath $target
+                actual_target = $(if ($null -eq $actualTarget) {
+                    '<unknown>'
+                } else {
+                    Format-RecordedShimPath $actualTarget
+                })
+                ok = $recordOk
+                reason = $reason
+            }
+        }
+    }
+    return [PSCustomObject]@{
+        records = @($records | Sort-Object -Property path, target -Unique)
+        valid = $valid
+    }
+}
+
+function Get-InstallVerification([string]$homeValue, [int]$index, [string[]]$allowedShimHomes) {
+    $failure = $null
+    try { $homeLexical = ([System.IO.Path]::GetFullPath($homeValue)).TrimEnd('\', '/') }
+    catch { $homeLexical = $null; $failure = 'invalid home path' }
+    if ($null -ne $homeLexical) {
+        try {
+            $homeItem = Get-Item -LiteralPath $homeLexical -Force -ErrorAction Stop
+            if (-not $homeItem.PSIsContainer) { $failure = 'home is missing or is not a directory' }
+            if ($null -eq $failure) {
+                $homeReal = (Get-CanonicalRealPath -InputPath $homeLexical).TrimEnd('\', '/')
+                $null = @(Get-ChildItem -LiteralPath $homeReal -Force -ErrorAction Stop | Select-Object -First 1)
+            }
+        } catch { $failure = 'home is missing, unreadable, or is not a directory' }
+    }
+    if ($null -ne $failure) {
+        return [PSCustomObject]@{
+            home_index = $index; consumer_home = '.'; input_error = $true; verdict = 'input_error'
+            ledger_version = $null; identity_unknown = $true; installs = @(); owned = 0
+            missing = @(); changed = @(); extras = @(); reparses = @(); router_shims = @(); ok = $false
+            warnings = @($failure)
+        }
+    }
+
+    # All containment, display, and substring operations use this single canonical
+    # home spelling. A junction-backed home therefore cannot mix lexical and real
+    # path lengths or roots.
+    $script:HomeAbs = $homeReal
+    $ledgerPath = Join-Path $homeReal $LEDGER_NAME
+    $warnings = @()
+    $installs = @()
+    $allMissing = @()
+    $allChanged = @()
+    $allExtras = @()
+    $allReparses = @()
+    $ownedTotal = 0
+    $ownershipValid = $true
+    $ledger = $null
+    try {
+        $ledgerAttributes = [System.IO.File]::GetAttributes($ledgerPath)
+        if (($ledgerAttributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0 -or
+            ($ledgerAttributes -band [System.IO.FileAttributes]::Directory) -ne 0) {
+            throw 'ledger is not a literal regular file'
+        }
+        $ledgerReal = Get-CanonicalRealPath -InputPath $ledgerPath
+        if (-not (Test-PathUnderRoot -Candidate $ledgerReal -Root $homeReal) -or
+            -not $ledgerReal.Equals([System.IO.Path]::GetFullPath($ledgerPath),
+                [System.StringComparison]::OrdinalIgnoreCase)) {
+            throw 'ledger leaves the home'
+        }
+        $ledger = ([System.IO.File]::ReadAllText($ledgerPath, [System.Text.Encoding]::UTF8) | ConvertFrom-Json)
+    } catch {
+        $warnings += 'install ledger absent or corrupt'
+    }
+    $version = [string](Get-ObjectField $ledger 'ledger_version' '')
+    $installObject = Get-ObjectField $ledger 'installs' $null
+    if ([string](Get-ObjectField $ledger 'tool' '') -cne 'skill-mesh' -or
+        ($version -ne '1' -and $version -ne '2') -or
+        $null -eq $installObject -or -not ($installObject -is [System.Management.Automation.PSCustomObject])) {
+        $warnings += 'install ledger schema is unsupported'
+        $installObject = $null
+    }
+
+    $identityUnknown = ($version -ne '2')
+    if ($identityUnknown -and $version -eq '1') { $warnings += 'identity unknown (schema 1 ledger)' }
+    $entryObjects = @()
+    if ($null -ne $installObject) {
+        $installProperties = @($installObject.PSObject.Properties)
+        $unknownCount = 0
+        foreach ($candidate in $installProperties) {
+            if (-not @($script:KnownProviders | Where-Object { [string]$_ -ceq [string]$candidate.Name }).Count) {
+                $unknownCount++
+            }
+        }
+        if ($unknownCount -gt 0) {
+            $ownershipValid = $false
+            $warnings += "install ledger has $unknownCount unknown provider key(s)"
+        }
+        foreach ($provider in @($script:KnownProviders | Sort-Object)) {
+            $property = $installObject.PSObject.Properties[$provider]
+            if ($null -eq $property) { continue }
+            $entry = $property.Value
+            $entryObjects += $entry
+            $rootRel = Get-SkillMeshDiscoveryRoot $provider
+            $ownership = if ([string]$property.Name -ceq $provider) {
+                Get-ValidVerificationOwnership $entry $provider $rootRel
+            } else { $null }
+            $owned = @()
+            $hashes = $null
+            $ownedSet = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+            $missing = @()
+            $changed = @()
+            $extras = @()
+            $reparses = @()
+            if ($null -eq $ownership) {
+                $ownershipValid = $false
+                $warnings += "malformed ownership record for provider $provider"
+            } else {
+                $owned = @($ownership.owned)
+                $hashes = $ownership.hashes
+                if ($owned.Count -eq 0) {
+                    $ownershipValid = $false
+                    $warnings += "installed payload is empty for provider $provider"
+                }
+            }
+            foreach ($relObject in $owned) {
+                $rel = [string]$relObject
+                $null = $ownedSet.Add($rel)
+                $pathState = Get-LiteralOwnedPathState $homeReal $rel $rootRel
+                if ($pathState.state -eq 'reparse') {
+                    $shown = Format-VerificationRelativePath $rel
+                    $changed += $shown
+                    $reparses += $shown
+                    continue
+                }
+                if ($pathState.state -ne 'file') {
+                    $missing += Format-VerificationRelativePath $rel
+                    continue
+                }
+                $expected = [string]$hashes.PSObject.Properties[$rel].Value
+                try { $actual = Get-FileSha256 $pathState.path } catch { $actual = '' }
+                if ($actual -cne $expected) { $changed += Format-VerificationRelativePath $rel }
+            }
+            if ($null -ne $ownership) {
+                $treeState = Get-VerificationTreeState $homeReal $rootRel $ownedSet
+                $extras = @($treeState.extras | ForEach-Object { Format-VerificationRelativePath $_ })
+                $reparses += @($treeState.reparses | ForEach-Object { Format-VerificationRelativePath $_ })
+            }
+            $ownedTotal += $owned.Count
+            $allMissing += $missing
+            $allChanged += $changed
+            $allExtras += $extras
+            $allReparses += $reparses
+            $semverIdentifier = '(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)'
+            $semverPattern = ('^v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)' +
+                '(?:-' + $semverIdentifier + '(?:\.' + $semverIdentifier + ')*)?' +
+                '(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$')
+            if ($version -eq '2' -and
+                (-not (Test-VerificationIdentity $entry 'release_tag' $semverPattern) -or
+                 -not (Test-VerificationIdentity $entry 'source_commit' '^[0-9a-f]{40}$') -or
+                 -not (Test-VerificationIdentity $entry 'dist_checksums_sha256' '^[0-9a-f]{64}$') -or
+                 -not (Test-VerificationTimestamp $entry) -or
+                 -not (Test-VerificationIdentity $entry 'installer_version' '^(?:unknown|2)$'))) {
+                $ownershipValid = $false
+                $warnings += "malformed release identity for provider $provider"
+            }
+            $tag = if ($version -eq '2') {
+                Get-SafeVerificationIdentity $entry 'release_tag' $semverPattern
+            } else { 'unknown' }
+            $commit = if ($version -eq '2') {
+                Get-SafeVerificationIdentity $entry 'source_commit' '^[0-9a-f]{40}$'
+            } else { 'unknown' }
+            $checksum = if ($version -eq '2') {
+                Get-SafeVerificationIdentity $entry 'dist_checksums_sha256' '^[0-9a-f]{64}$'
+            } else { 'unknown' }
+            $installs += [PSCustomObject]@{
+                provider = $provider; tag = $tag; commit = $commit; checksum = $checksum
+                ownership_valid = ($null -ne $ownership); owned = $owned.Count
+                missing = @($missing | Sort-Object -Unique)
+                changed = @($changed | Sort-Object -Unique); extras = @($extras | Sort-Object -Unique)
+                reparses = @($reparses | Sort-Object -Unique)
+            }
+        }
+    }
+    $shimState = if ($null -ne $ledger) {
+        Get-RouterShimRecords $ledger $entryObjects $homeReal $allowedShimHomes
+    } else {
+        [PSCustomObject]@{ records = @(); valid = $false }
+    }
+    $routerShims = @($shimState.records)
+    $allMissing = @($allMissing | Sort-Object -Unique)
+    $allChanged = @($allChanged | Sort-Object -Unique)
+    $allExtras = @($allExtras | Sort-Object -Unique)
+    $allReparses = @($allReparses | Sort-Object -Unique)
+    $ok = ($null -ne $installObject -and $installs.Count -gt 0 -and $ownershipValid -and
+        $ownedTotal -gt 0 -and $allMissing.Count -eq 0 -and $allChanged.Count -eq 0 -and
+        $allReparses.Count -eq 0 -and $shimState.valid)
+    if ($null -ne $installObject -and $ownedTotal -eq 0) { $warnings += 'installed payload is empty' }
+    $reportedVersion = $null
+    if ($version -eq '1' -or $version -eq '2') { $reportedVersion = [int]$version }
+    elseif ($version -cmatch '^[0-9]{1,9}$') { $reportedVersion = $version }
+    return [PSCustomObject]@{
+        home_index = $index
+        consumer_home = $(if ($AbsolutePaths) { $homeReal } else { '.' })
+        input_error = $false
+        verdict = $(if ($ok) { 'intact' } else { 'drift' })
+        ledger_version = $reportedVersion
+        identity_unknown = $identityUnknown
+        installs = @($installs)
+        owned = $ownedTotal
+        missing = @($allMissing)
+        changed = @($allChanged)
+        extras = @($allExtras)
+        reparses = @($allReparses)
+        router_shims = @($routerShims)
+        ok = $ok
+        warnings = @($warnings | Sort-Object -Unique)
+    }
+}
+
+function Invoke-InstallVerification {
+    $targetHomes = @()
+    $allowedShimHomes = @()
+    $allowedPrefix = 'AllowedRouterShimHome='
+    foreach ($argument in $TargetHome) {
+        $text = [string]$argument
+        if ($text.StartsWith($allowedPrefix, [System.StringComparison]::Ordinal)) {
+            $allowedShimHomes += $text.Substring($allowedPrefix.Length)
+        } else {
+            $targetHomes += $text
+        }
+    }
+    if ($targetHomes.Count -eq 0 -or
+        @($targetHomes | Where-Object { [string]::IsNullOrWhiteSpace($_) }).Count -gt 0) {
+        Exit-Invalid '-Home is required (one or more consumer homes to inspect).'
+    }
+    $canonicalAllowed = @()
+    foreach ($allowedHome in $allowedShimHomes) {
+        if ([string]::IsNullOrWhiteSpace($allowedHome) -or
+            -not [System.IO.Path]::IsPathRooted($allowedHome) -or
+            $allowedHome -notmatch '^(?:[A-Za-z]:[\\/]|[\\/]{2}[^\\/]+[\\/][^\\/]+(?:[\\/]|$))') {
+            Exit-Invalid 'AllowedRouterShimHome requires a nonempty absolute directory path.'
+        }
+        $allowedState = Get-LiteralAbsolutePathState $allowedHome 'directory'
+        if (-not $allowedState.ok) {
+            Exit-Invalid 'AllowedRouterShimHome must name an existing literal directory with no reparse component.'
+        }
+        $canonicalAllowed += $allowedState.path.TrimEnd('\', '/')
+    }
+    $canonicalAllowed = @($canonicalAllowed | Sort-Object -Unique)
+    $manifest = Read-Manifest
+    $script:ManifestMap = $manifest.skills
+    $script:KnownProviders = @($manifest.providers)
+    $script:ProviderRoots = Get-SkillMeshDiscoveryRoots
+    $rootProviders = @($script:ProviderRoots.Keys | Sort-Object)
+    if ((Compare-Object -CaseSensitive $rootProviders @($script:KnownProviders | Sort-Object))) {
+        Exit-Invalid 'manifest providers and discovery-root providers do not match'
+    }
+    $homes = @()
+    for ($i = 0; $i -lt $targetHomes.Count; $i++) {
+        $homes += Get-InstallVerification $targetHomes[$i] ($i + 1) $canonicalAllowed
+    }
+    $report = [PSCustomObject]@{ verification_version = 1; homes = @($homes) }
+    if ($Format -eq 'json') {
+        Write-Output ($report | ConvertTo-Json -Depth 12)
+    } else {
+        $lines = New-Object System.Collections.Generic.List[string]
+        $lines.Add('skill-mesh install verification')
+        foreach ($verifiedHome in $homes) {
+            $lines.Add("home $($verifiedHome.home_index): verdict=$($verifiedHome.verdict) ok=$($verifiedHome.ok.ToString().ToLowerInvariant()) ledger_schema=$($verifiedHome.ledger_version)")
+            foreach ($install in @($verifiedHome.installs)) {
+                $lines.Add("  $($install.provider): tag=$($install.tag) commit=$($install.commit) checksum=$($install.checksum) owned=$($install.owned) missing=$(@($install.missing).Count) changed=$(@($install.changed).Count) extras=$(@($install.extras).Count)")
+                foreach ($rel in @($install.missing)) { $lines.Add("    missing: $rel") }
+                foreach ($rel in @($install.changed)) { $lines.Add("    changed: $rel") }
+                foreach ($rel in @($install.extras)) { $lines.Add("    extra: $rel") }
+                foreach ($rel in @($install.reparses)) { $lines.Add("    reparse: $rel") }
+            }
+            foreach ($shim in @($verifiedHome.router_shims)) {
+                $lines.Add("  router shim: $($shim.path) -> $($shim.actual_target) (recorded=$($shim.target), ok=$($shim.ok.ToString().ToLowerInvariant()), reason=$($shim.reason))")
+            }
+            foreach ($warning in @($verifiedHome.warnings)) { $lines.Add("  WARNING: $warning") }
+        }
+        Write-Output ($lines -join [Environment]::NewLine)
+    }
+    if (@($homes | Where-Object { $_.input_error }).Count -gt 0) { exit 2 }
+    if (@($homes | Where-Object { -not $_.ok }).Count -gt 0) { exit 1 }
+    exit 0
+}
+
 # -- Main ---------------------------------------------------------------------
 
+if ($VerifyInstall) { Invoke-InstallVerification }
+
 # -- Validate -Home (never prompt; exit 2 on any invalid input) --
-if ([string]::IsNullOrWhiteSpace($TargetHome)) {
+if ($TargetHome.Count -ne 1 -or [string]::IsNullOrWhiteSpace($TargetHome[0])) {
     Exit-Invalid "-Home is required (path to the consumer home to inspect)."
 }
 # The -Home value is NEVER quoted back. It is an absolute path by construction and
@@ -601,7 +1291,7 @@ if ([string]::IsNullOrWhiteSpace($TargetHome)) {
 # accident-shaped line into stderr -- a stream a caller may fold into a pasted
 # report. The caller just supplied the value, so repeating it adds nothing.
 try {
-    $script:HomeAbs = ([System.IO.Path]::GetFullPath($TargetHome)).TrimEnd('\', '/')
+    $script:HomeAbs = ([System.IO.Path]::GetFullPath($TargetHome[0])).TrimEnd('\', '/')
 } catch {
     Exit-Invalid "-Home is not a valid path ($($_.Exception.GetType().Name))."
 }
