@@ -188,19 +188,28 @@ def consumer_skill_md(name):
     )
 
 
-def ledger(providers):
+def ledger(providers, version=1):
     """A well-formed install ledger naming exactly `providers`."""
     roots = {"claude": CLAUDE_ROOT, "gpt": GPT_ROOT}
     installs = {}
     for p in providers:
         sub = roots[p]
-        installs[p] = {
+        entry = {
             "provider": p,
             "discovery_subdir": sub,
             "owned_files": [sub + "/build-phase/SKILL.md", sub + "/build-phase/core.md"],
             "created_dirs": [sub, sub + "/build-phase"],
         }
-    doc = {"tool": "skill-mesh", "ledger_version": 1, "installs": installs}
+        if version == 2:
+            entry.update({
+                "release_tag": "v3.0.5",
+                "source_commit": "a" * 40,
+                "dist_checksums_sha256": "b" * 64,
+                "installed_at_utc": "2026-12-15T12:34:56.000Z",
+                "installer_version": "2",
+            })
+        installs[p] = entry
+    doc = {"tool": "skill-mesh", "ledger_version": version, "installs": installs}
     return json.dumps(doc, indent=2) + "\n"
 
 

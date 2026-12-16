@@ -118,7 +118,7 @@ $SCHEMA_VERSION = 1
 $CODEX_ROOT_REL = Get-SkillMeshDiscoveryRoot 'codex'
 $LEDGER_NAME = '.skill-mesh-install.json'
 $SHARED_DIR_NAME = '_shared'
-$LEDGER_VERSION_EXPECTED = 1
+$LEDGER_VERSIONS_SUPPORTED = @(1, 2)
 $PROVIDER = 'codex'
 
 # -- Error helper -------------------------------------------------------------
@@ -495,7 +495,8 @@ function Get-CodexLedgerReport {
     if ($null -eq $installsProp -or
         -not ($installsProp.Value -is [System.Management.Automation.PSCustomObject]) -or
         $null -eq $verProp -or
-        ([string]$verProp.Value) -ne ([string]$LEDGER_VERSION_EXPECTED)) {
+        -not (@($LEDGER_VERSIONS_SUPPORTED | ForEach-Object { [string]$_ }) -contains
+            [string]$verProp.Value)) {
         return [PSCustomObject]@{
             state = 'corrupt'; codex_installed = $false; codex_owned_files = 0
             discovery_subdir_matches_map = $null

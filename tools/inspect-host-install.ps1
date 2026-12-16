@@ -175,7 +175,7 @@ $LEDGER_NAME = '.skill-mesh-install.json'
 $SHARED_DIR_NAME = '_shared'
 $LEGACY_ROUTER_REL = '.claude/lib/skill-router.ps1'
 $CANONICAL_ROUTER_REL = 'runtime/skill-router.ps1'
-$LEDGER_VERSION_EXPECTED = 1
+$LEDGER_VERSIONS_SUPPORTED = @(1, 2)
 
 # -- Error helper -------------------------------------------------------------
 
@@ -534,7 +534,9 @@ function Get-LedgerState {
         return [PSCustomObject]@{ state = 'corrupt'; providers = @(); unrecognized_provider_count = 0 }
     }
     $verProp = $parsed.PSObject.Properties['ledger_version']
-    if ($null -eq $verProp -or ([string]$verProp.Value) -ne ([string]$LEDGER_VERSION_EXPECTED)) {
+    if ($null -eq $verProp -or
+        -not (@($LEDGER_VERSIONS_SUPPORTED | ForEach-Object { [string]$_ }) -contains
+            [string]$verProp.Value)) {
         return [PSCustomObject]@{ state = 'corrupt'; providers = @(); unrecognized_provider_count = 0 }
     }
     # Provider NAMES only -- never any owned_files / created_dirs payload -- AND only

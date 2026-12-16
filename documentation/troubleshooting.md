@@ -178,6 +178,17 @@ instead; its `HostInstallReport` is at `schema_version` 3, the version that
 added the `profiles.codex` key beside `profiles.claude` and `profiles.gpt`.
 Both accept `-Format json`.
 
+The skill ownership ledger has two supported schemas. Schema 1 is the historical
+ownership-only form. Schema 2 adds per-provider `release_tag`, `source_commit`,
+`dist_checksums_sha256`, `installed_at_utc`, and `installer_version`. The inspector
+and Codex probe accept both; any other `ledger_version` is corrupt. An `unknown`
+release identity is not corruption: it means the profile came from a distribution
+without `RELEASE-IDENTITY.json`, its identity/checksum pair did not verify against
+the complete `dist/` tree, a schema-1 entry was upgraded during a later install, or
+an interrupted install left a conservatively reconciled mixed tree. Reinstall from
+an intact extracted release bundle when release identity is required; do not
+hand-edit the ledger.
+
 ### Codex: the Codex CLI sees no skill-mesh skills
 
 Either the profile was never installed, or it went into a different home than

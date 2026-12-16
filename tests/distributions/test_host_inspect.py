@@ -668,7 +668,17 @@ def test_bad_version_ledger_is_not_reached_through_the_installs_branch(tmp_path)
     led = json.loads((home / fx.LEDGER_NAME).read_text(encoding="utf-8"))
     assert isinstance(led["installs"], dict) and led["installs"], \
         "version fixture must have valid installs or it trips the installs branch"
-    assert led["ledger_version"] != 1
+    assert led["ledger_version"] == 99
+
+
+@pytest.mark.parametrize("version", [1, 2])
+def test_supported_ledger_versions_are_valid(version, tmp_path):
+    home = _materialize("02-generated", tmp_path / "home")
+    (home / fx.LEDGER_NAME).write_text(fx.ledger(["claude", "gpt"], version),
+                                      encoding="utf-8")
+    d = _inspect_json(home)
+    assert d["ledger"]["state"] == "valid"
+    assert d["ledger"]["providers"] == ["claude", "gpt"]
 
 
 def test_valid_ledger_reports_no_unrecognized_providers(tmp_path):

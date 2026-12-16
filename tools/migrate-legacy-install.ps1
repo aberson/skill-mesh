@@ -181,6 +181,7 @@ $RETIRED_ROOT_REL = Get-SkillMeshRetiredCopilotRoot
 
 $LEDGER_NAME = '.skill-mesh-install.json'
 $LEDGER_VERSION = 1
+$LEDGER_VERSIONS_SUPPORTED = @(1, 2)
 
 # The shared support payload the builder emits at each PROFILE ROOT, as a sibling of
 # the per-skill directories (tools/build-distributions.ps1 $SHARED_DEST). One
@@ -1123,7 +1124,9 @@ function New-MigrationPlan([string]$distAbs, [string]$backupAbs, [string]$migrat
     $ledgerRel = $LEDGER_NAME
     $ledgerAbs = Resolve-HomeTargetForRead $ledgerRel
     $createdDirs = Get-CreatedDirs $installs
-    $ledgerJson = New-LedgerJson $installs $providerRoots $createdDirs (Get-PriorCreatedDirs $ledgerAbs)
+    $priorLedger = Get-PriorLedgerForRewrite $ledgerAbs
+    $ledgerJson = New-LedgerJson $installs $providerRoots $createdDirs `
+        (Get-PriorCreatedDirs $priorLedger) $priorLedger
     $ledgerPostHash = Get-SkillMeshStringSha256 $ledgerJson
     $providerRootsObj = [PSCustomObject]@{}
     foreach ($provider in @($providerRoots.Keys | Sort-Object)) {
@@ -1242,17 +1245,40 @@ function Get-CreatedDirs($installs) {
     return , @(@($set) | Sort-Object)
 }
 
-function Get-PriorCreatedDirs([string]$ledgerAbs) {
+function Get-PriorLedgerForRewrite([string]$ledgerAbs) {
+    $parsed = Read-JsonFile $ledgerAbs
+    if ($null -eq $parsed -or
+        [string](Get-SkillMeshTxField $parsed 'tool' '') -cne 'skill-mesh') { return $null }
+    $installs = Get-SkillMeshTxField $parsed 'installs'
+    $versionProperty = $parsed.PSObject.Properties['ledger_version']
+    $version = if ($null -ne $versionProperty) { $versionProperty.Value } else { $null }
+    $isInteger = ($version -is [sbyte] -or $version -is [byte] -or
+        $version -is [int16] -or $version -is [uint16] -or
+        $version -is [int32] -or $version -is [uint32] -or
+        $version -is [int64] -or $version -is [uint64])
+    if ($null -ne $versionProperty -and
+        (-not $isInteger -or
+         -not (@('1', '2') -contains [string]$version))) {
+        Exit-Blocked 'LEDGER_SCHEMA_UNSUPPORTED' `
+            "the existing install ledger has unsupported ledger_version '$version'; nothing was written."
+    }
+    if (-not ($installs -is [System.Management.Automation.PSCustomObject]) -or
+        $null -eq $versionProperty -or
+        -not (@('1', '2') -contains [string]$version)) { return $null }
+    return $parsed
+}
+
+function Get-PriorCreatedDirs($parsed) {
     # provider -> the created_dirs the PRIOR ledger already claimed. Read
     # defensively: a corrupt or old-shape ledger yields an empty map, never a throw.
     $map = @{}
-    $parsed = Read-JsonFile $ledgerAbs
     if ($null -eq $parsed) { return $map }
     $installs = Get-SkillMeshTxField $parsed 'installs'
     if ($null -eq $installs -or -not ($installs -is [System.Management.Automation.PSCustomObject])) {
         return $map
     }
-    if ([string](Get-SkillMeshTxField $parsed 'ledger_version') -ne [string]$LEDGER_VERSION) {
+    if (-not (@($LEDGER_VERSIONS_SUPPORTED | ForEach-Object { [string]$_ }) -contains
+        [string](Get-SkillMeshTxField $parsed 'ledger_version'))) {
         return $map
     }
     foreach ($p in @($installs.PSObject.Properties)) {
@@ -1283,7 +1309,8 @@ function Get-PriorCreatedDirs([string]$ledgerAbs) {
     return $map
 }
 
-function New-LedgerJson($installs, $providerRoots, $createdDirs, $priorCreatedDirs) {
+function New-LedgerJson($installs, $providerRoots, $createdDirs, $priorCreatedDirs,
+        $priorLedger) {
     # The rewritten ownership ledger. It indexes ONLY the files this migration
     # INSTALLED, which scopes the set the installer uninstall examines.
     #
@@ -1354,11 +1381,28 @@ function New-LedgerJson($installs, $providerRoots, $createdDirs, $priorCreatedDi
             owned_file_hashes = $ownedHashes
             created_dirs     = @($dirs)
         }
+        $priorVersion = if ($null -ne $priorLedger) {
+            [int](Get-SkillMeshTxField $priorLedger 'ledger_version')
+        } else { $LEDGER_VERSION }
+        if ($priorVersion -eq 2) {
+            # Migration replaces the ownership map with the bytes in this plan. It
+            # is not the prior release install, and deterministic plans cannot mint
+            # a truthful wall-clock install time. Preserve schema 2, not stale
+            # provenance: every identity field is explicitly unknown.
+            foreach ($field in @('release_tag', 'source_commit', 'dist_checksums_sha256',
+                                 'installed_at_utc', 'installer_version')) {
+                $entry | Add-Member -NotePropertyName $field `
+                    -NotePropertyValue 'unknown' -Force
+            }
+        }
         $installsObj | Add-Member -NotePropertyName $p -NotePropertyValue $entry -Force
     }
+    $ledgerVersion = if ($null -ne $priorLedger) {
+        [int](Get-SkillMeshTxField $priorLedger 'ledger_version')
+    } else { $LEDGER_VERSION }
     $ledger = [PSCustomObject]@{
         tool           = 'skill-mesh'
-        ledger_version = $LEDGER_VERSION
+        ledger_version = $ledgerVersion
         installs       = $installsObj
     }
     return ($ledger | ConvertTo-Json -Depth 8)
@@ -2709,7 +2753,8 @@ function Assert-RecoveryLedgerContract($plan, $ledgerAction,
         throw "plan ledger_json has an invalid top-level contract."
     }
     $ledgerVersion = Get-SkillMeshTxField $ledger 'ledger_version'
-    if (-not ($ledgerVersion -is [int]) -or [int]$ledgerVersion -ne $LEDGER_VERSION) {
+    if (-not ($ledgerVersion -is [int]) -or
+        -not (@($LEDGER_VERSIONS_SUPPORTED) -contains [int]$ledgerVersion)) {
         throw "plan ledger_json has an unsupported ledger_version."
     }
     $ledgerInstalls = Get-SkillMeshTxField $ledger 'installs'
@@ -2820,11 +2865,23 @@ function Assert-RecoveryLedgerContract($plan, $ledgerAction,
         $expectedEntryFields = @('provider', 'discovery_subdir', 'owned_files')
         if ($hashMode) { $expectedEntryFields += 'owned_file_hashes' }
         $expectedEntryFields += 'created_dirs'
+        if ([int]$ledgerVersion -eq 2) {
+            $expectedEntryFields += @('release_tag', 'source_commit',
+                'dist_checksums_sha256', 'installed_at_utc', 'installer_version')
+        }
         if (($entryFields -join "`n") -cne ($expectedEntryFields -join "`n") -or
             [string](Get-SkillMeshTxField $entry 'provider') -cne $provider -or
             [string](Get-SkillMeshTxField $entry 'discovery_subdir') -cne
                 [string]$DISCOVERY_SUBDIR[$provider]) {
             throw "plan ledger_json provider '$provider' metadata is invalid."
+        }
+        if ([int]$ledgerVersion -eq 2) {
+            foreach ($field in @('release_tag', 'source_commit', 'dist_checksums_sha256',
+                                 'installed_at_utc', 'installer_version')) {
+                if ([string](Get-SkillMeshTxField $entry $field) -cne 'unknown') {
+                    throw "plan ledger_json provider '$provider' identity metadata is invalid."
+                }
+            }
         }
 
         $ownedProp = @($entry.PSObject.Properties | Where-Object {

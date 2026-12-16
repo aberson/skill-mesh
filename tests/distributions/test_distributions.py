@@ -33,6 +33,7 @@ NODE = shutil.which("node")
 REPO_ROOT = Path(__file__).resolve().parents[2]
 BUILD_SCRIPT = REPO_ROOT / "tools" / "build-distributions.ps1"
 INSTALL_SCRIPT = REPO_ROOT / "tools" / "install-skill-mesh.ps1"
+PROBE_CODEX_SCRIPT = REPO_ROOT / "tools" / "probe-codex-skills.ps1"
 PROVENANCE_SCRIPT = REPO_ROOT / "tools" / "skill-mesh-provenance.ps1"
 MANIFEST_PATH = REPO_ROOT / "config" / "skill-manifest.json"
 SKILLS_ROOT = REPO_ROOT / "skills"
@@ -1657,6 +1658,27 @@ def _ledger(home):
     return json.loads(p.read_text(encoding="utf-8"))
 
 
+def _stage_release(dist, stage, release_tag="v9.8.7", source_commit=None):
+    """Copy a built dist into the exact release metadata shape the installer verifies."""
+    stage = Path(stage)
+    staged_dist = stage / "dist"
+    shutil.copytree(dist, staged_dist)
+    records = []
+    for path in sorted(p for p in staged_dist.rglob("*") if p.is_file()):
+        records.append(
+            f"{hashlib.sha256(path.read_bytes()).hexdigest()}  "
+            f"{path.relative_to(stage).as_posix()}")
+    checksum_bytes = ("# fixture release checksums\n" + "\n".join(records) + "\n").encode()
+    (stage / "CHECKSUMS.txt").write_bytes(checksum_bytes)
+    identity = {
+        "release_tag": release_tag,
+        "source_commit": source_commit or "a" * 40,
+        "dist_checksums_sha256": hashlib.sha256(checksum_bytes).hexdigest(),
+    }
+    (stage / "RELEASE-IDENTITY.json").write_text(json.dumps(identity), encoding="utf-8")
+    return staged_dist, identity
+
+
 # The claude case is a kept full-catalog acceptance install; the gpt case installs
 # the one-skill distribution (v3 guard Step 8; see one_skill_dist).
 @pytest.mark.parametrize("provider,dist_fixture",
@@ -1692,6 +1714,265 @@ def test_install_places_profile_and_resolves_adapter(request, tmp_path, provider
     assert set(entry["owned_file_hashes"]) == set(entry["owned_files"])
     assert all(re.fullmatch(r"[0-9a-f]{64}", h)
                for h in entry["owned_file_hashes"].values())
+    assert led["ledger_version"] == 2
+    assert entry["release_tag"] == "unknown"
+    assert entry["source_commit"] == "unknown"
+    assert entry["dist_checksums_sha256"] == "unknown"
+    assert entry["installer_version"] == "2"
+    assert re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z",
+                        entry["installed_at_utc"])
+
+
+def test_staged_release_identity_round_trips_into_schema_2(one_skill_dist, tmp_path):
+    staged_dist, identity = _stage_release(one_skill_dist, tmp_path / "stage")
+    home = tmp_path / "home"
+    r = _install(home, "claude", dist_dir=staged_dist)
+    assert r.returncode == 0, r.stderr
+    entry = _ledger(home)["installs"]["claude"]
+    assert {key: entry[key] for key in (
+        "release_tag", "source_commit", "dist_checksums_sha256"
+    )} == {key: identity[key] for key in (
+        "release_tag", "source_commit", "dist_checksums_sha256"
+    )}
+
+
+@pytest.mark.parametrize("release_tag", [
+    None,
+    "",
+    "1.2.3",
+    "v1.2",
+    "v01.2.3",
+    "v1.02.3",
+    "v1.2.03",
+    "v1.2.3-01",
+    "v1.2.3-rc..1",
+    "v1.2.3+build..1",
+])
+def test_invalid_release_tag_becomes_unknown(release_tag, one_skill_dist, tmp_path):
+    staged_dist, identity = _stage_release(one_skill_dist, tmp_path / "stage")
+    identity_path = staged_dist.parent / "RELEASE-IDENTITY.json"
+    identity["release_tag"] = release_tag
+    identity_path.write_text(json.dumps(identity), encoding="utf-8")
+
+    home = tmp_path / "home"
+    r = _install(home, "claude", dist_dir=staged_dist)
+    assert r.returncode == 0, r.stderr
+    entry = _ledger(home)["installs"]["claude"]
+    assert entry["release_tag"] == "unknown"
+    assert entry["source_commit"] == identity["source_commit"]
+    assert entry["dist_checksums_sha256"] == identity["dist_checksums_sha256"]
+
+
+@pytest.mark.parametrize("release_tag", [
+    "v4.0.0-alpha.1",
+    "v4.0.0+build.17",
+    "v4.0.0-alpha.1+build.17",
+])
+def test_prerelease_and_build_release_tags_are_preserved(
+        release_tag, one_skill_dist, tmp_path):
+    staged_dist, identity = _stage_release(
+        one_skill_dist, tmp_path / "stage", release_tag=release_tag)
+    home = tmp_path / "home"
+    r = _install(home, "claude", dist_dir=staged_dist)
+    assert r.returncode == 0, r.stderr
+    entry = _ledger(home)["installs"]["claude"]
+    assert entry["release_tag"] == release_tag
+    assert entry["source_commit"] == identity["source_commit"]
+    assert entry["dist_checksums_sha256"] == identity["dist_checksums_sha256"]
+
+
+def test_stale_release_identity_is_not_trusted(one_skill_dist, tmp_path):
+    staged_dist, _ = _stage_release(one_skill_dist, tmp_path / "stage")
+    source = staged_dist / "claude" / "build-phase" / "core.md"
+    source.write_bytes(source.read_bytes() + b"\nchanged after release checksums\n")
+    home = tmp_path / "home"
+    r = _install(home, "claude", dist_dir=staged_dist)
+    assert r.returncode == 0, r.stderr
+    entry = _ledger(home)["installs"]["claude"]
+    assert entry["release_tag"] == "unknown"
+    assert entry["source_commit"] == "unknown"
+    assert entry["dist_checksums_sha256"] == "unknown"
+    assert "could not be verified" in r.stderr
+
+
+@pytest.mark.parametrize("change", ["mutated", "missing"])
+def test_other_provider_change_downgrades_release_identity(
+        change, one_skill_dist, tmp_path):
+    staged_dist, _ = _stage_release(one_skill_dist, tmp_path / "stage")
+    other_provider_file = staged_dist / "gpt" / "build-phase" / "core.md"
+    if change == "mutated":
+        other_provider_file.write_bytes(
+            other_provider_file.read_bytes() + b"\nchanged after release checksums\n")
+    else:
+        other_provider_file.unlink()
+
+    home = tmp_path / "home"
+    r = _install(home, "claude", dist_dir=staged_dist)
+    assert r.returncode == 0, r.stderr
+    entry = _ledger(home)["installs"]["claude"]
+    assert entry["release_tag"] == "unknown"
+    assert entry["source_commit"] == "unknown"
+    assert entry["dist_checksums_sha256"] == "unknown"
+    assert "could not be verified" in r.stderr
+
+
+def test_release_identity_uses_frozen_pairs_and_one_checksum_snapshot():
+    text = INSTALL_SCRIPT.read_text(encoding="utf-8")
+    start = text.index("function Get-ReleaseInstallIdentity")
+    end = text.index("function Test-InstallPayloadMatchesPrior", start)
+    identity_reader = text[start:end]
+    assert identity_reader.count("ReadAllBytes($checksumsPath)") == 1
+    assert "ReadAllLines($checksumsPath" not in identity_reader
+    assert "Get-SkillMeshFileSha256 $checksumsPath" not in identity_reader
+    assert "foreach ($pair in @($pairs))" in identity_reader
+    assert "[string]$pair[3]" in identity_reader
+    assert "Get-ChildItem -LiteralPath $distRoot -Recurse -File" in identity_reader
+    pairs_frozen = text.index("$pairs += , @($f.FullName, $safeTarget, $rel, $sourceHash)")
+    identity_checked = text.index("$installIdentity = Get-ReleaseInstallIdentity $sourceDir $pairs")
+    assert identity_checked > pairs_frozen
+
+
+def test_changed_unknown_distribution_gets_a_new_install_time(one_skill_dist, tmp_path):
+    home = tmp_path / "home"
+    assert _install(home, "claude", dist_dir=one_skill_dist).returncode == 0
+    first_time = _ledger(home)["installs"]["claude"]["installed_at_utc"]
+    changed = tmp_path / "changed"
+    shutil.copytree(one_skill_dist, changed)
+    source = changed / "claude" / "build-phase" / "core.md"
+    source.write_bytes(source.read_bytes() + b"\nchanged unknown distribution\n")
+    r = _install(home, "claude", dist_dir=changed)
+    assert r.returncode == 0, r.stderr
+    assert _ledger(home)["installs"]["claude"]["installed_at_utc"] != first_time
+
+
+def test_schema_1_fabricated_identity_cannot_preserve_install_time(
+        one_skill_dist, tmp_path):
+    home = tmp_path / "home"
+    assert _install(home, "claude", dist_dir=one_skill_dist).returncode == 0
+    ledger_path = home / ".skill-mesh-install.json"
+    ledger = _ledger(home)
+    fabricated_time = "2025-01-02T03:04:05.006Z"
+    ledger["ledger_version"] = 1
+    entry = ledger["installs"]["claude"]
+    entry.update({
+        "release_tag": "unknown",
+        "source_commit": "unknown",
+        "dist_checksums_sha256": "unknown",
+        "installed_at_utc": fabricated_time,
+        "installer_version": "2",
+    })
+    ledger_path.write_text(json.dumps(ledger), encoding="utf-8")
+
+    r = _install(home, "claude", dist_dir=one_skill_dist)
+    assert r.returncode == 0, r.stderr
+    assert _ledger(home)["installs"]["claude"]["installed_at_utc"] != fabricated_time
+
+
+def test_schema_2_identical_reinstall_preserves_valid_install_time(
+        one_skill_dist, tmp_path):
+    home = tmp_path / "home"
+    assert _install(home, "claude", dist_dir=one_skill_dist).returncode == 0
+    before = _ledger(home)["installs"]["claude"]["installed_at_utc"]
+    r = _install(home, "claude", dist_dir=one_skill_dist)
+    assert r.returncode == 0, r.stderr
+    assert _ledger(home)["installs"]["claude"]["installed_at_utc"] == before
+
+
+def test_schema_2_invalid_install_time_is_not_preserved(one_skill_dist, tmp_path):
+    home = tmp_path / "home"
+    assert _install(home, "claude", dist_dir=one_skill_dist).returncode == 0
+    ledger_path = home / ".skill-mesh-install.json"
+    ledger = _ledger(home)
+    ledger["installs"]["claude"]["installed_at_utc"] = "not-an-iso-utc-timestamp"
+    ledger_path.write_text(json.dumps(ledger), encoding="utf-8")
+
+    r = _install(home, "claude", dist_dir=one_skill_dist)
+    assert r.returncode == 0, r.stderr
+    assert (_ledger(home)["installs"]["claude"]["installed_at_utc"] !=
+            "not-an-iso-utc-timestamp")
+
+
+def test_drive_root_distdir_without_identity_still_installs(one_skill_dist, tmp_path):
+    root = tmp_path / "drive-root"
+    shutil.copytree(one_skill_dist, root)
+    drive = next((f"{letter}:" for letter in reversed("DEFGHIJKLMNOPQRSTUVWXYZ")
+                  if not Path(f"{letter}:\\").exists()), None)
+    if drive is None:
+        pytest.skip("no unused drive letter is available for the drive-root fixture")
+    mounted = subprocess.run(["subst", drive, str(root)], capture_output=True, text=True)
+    if mounted.returncode != 0:
+        pytest.skip(f"subst could not create the drive-root fixture: {mounted.stderr}")
+    try:
+        home = tmp_path / "home"
+        r = _install(home, "claude", dist_dir=drive + "\\")
+        assert r.returncode == 0, r.stderr
+        assert _ledger(home)["installs"]["claude"]["release_tag"] == "unknown"
+    finally:
+        subprocess.run(["subst", drive, "/D"], capture_output=True, text=True)
+
+
+def test_schema_1_install_uninstall_reinstall_keeps_owned_files(one_skill_dist, tmp_path):
+    home = tmp_path / "home"
+    assert _install(home, "claude", dist_dir=one_skill_dist).returncode == 0
+    assert _install(home, "gpt", dist_dir=one_skill_dist).returncode == 0
+    ledger_path = home / ".skill-mesh-install.json"
+    legacy = _ledger(home)
+    legacy["ledger_version"] = 1
+    residue = {
+        "release_tag": "v9.9.9",
+        "source_commit": "f" * 40,
+        "dist_checksums_sha256": "e" * 64,
+        "installed_at_utc": "2025-01-02T03:04:05.006Z",
+        "installer_version": "999",
+    }
+    for provider in ("claude", "gpt"):
+        legacy["installs"][provider].update(residue)
+    ledger_path.write_text(json.dumps(legacy), encoding="utf-8")
+
+    upgraded = _install(home, "claude", dist_dir=one_skill_dist)
+    assert upgraded.returncode == 0, upgraded.stderr
+    ledger = _ledger(home)
+    assert ledger["ledger_version"] == 2
+    assert ledger["installs"]["claude"]["release_tag"] == "unknown"
+    assert ledger["installs"]["claude"]["source_commit"] == "unknown"
+    assert ledger["installs"]["claude"]["dist_checksums_sha256"] == "unknown"
+    assert set(ledger["installs"]["claude"]["owned_files"])
+    assert {key: ledger["installs"]["gpt"][key] for key in residue} == {
+        key: "unknown" for key in residue
+    }
+    assert _install(home, "claude", uninstall=True).returncode == 0
+    assert _install(home, "claude", dist_dir=one_skill_dist).returncode == 0
+    reinstalled = _ledger(home)["installs"]["claude"]
+    assert reinstalled["owned_files"]
+    assert all((home / rel).is_file() for rel in reinstalled["owned_files"])
+
+
+@pytest.mark.parametrize("version, accepted", [(1, True), (2, True), (99, False)])
+def test_installer_ledger_reader_accepts_1_and_2_only(version, accepted,
+                                                      one_skill_dist, tmp_path):
+    home = tmp_path / "home"
+    assert _install(home, "claude", dist_dir=one_skill_dist).returncode == 0
+    ledger = _ledger(home)
+    ledger["ledger_version"] = version
+    (home / ".skill-mesh-install.json").write_text(json.dumps(ledger), encoding="utf-8")
+    owned = [home / rel for rel in ledger["installs"]["claude"]["owned_files"]]
+    r = _install(home, "claude", uninstall=True)
+    assert (r.returncode == 0) is accepted, r.stderr
+    assert all(not path.exists() for path in owned) if accepted else all(
+        path.exists() for path in owned)
+
+
+@pytest.mark.parametrize("version, expected_state", [(1, "valid"), (2, "valid"), (99, "corrupt")])
+def test_codex_probe_ledger_version_contract(version, expected_state, tmp_path):
+    home = tmp_path / "home"
+    home.mkdir()
+    _write_ledger(home, "codex", owned=[], created=[])
+    ledger = _ledger(home)
+    ledger["ledger_version"] = version
+    (home / ".skill-mesh-install.json").write_text(json.dumps(ledger), encoding="utf-8")
+    r = _run(PROBE_CODEX_SCRIPT, ["-Home", str(home), "-Format", "json"])
+    assert r.returncode == 0, r.stderr
+    assert json.loads(r.stdout)["ledger"]["state"] == expected_state
 
 
 def test_reinstall_is_idempotent(dist_root, tmp_path):
@@ -2638,6 +2919,9 @@ def test_partial_copy_recovery_ledger_lists_only_existing_files(one_skill_dist, 
     ghosts = [o for o in owned
               if not (home / Path(o.replace("/", "\\"))).exists()]
     assert not ghosts, f"recovery ledger lists non-existent (ghost) files: {ghosts}"
+    for field in ("release_tag", "source_commit", "dist_checksums_sha256",
+                  "installed_at_utc", "installer_version"):
+        assert entry[field] == "unknown", field
     # The file the copy could not replace keeps its old bytes and its OLD authority.
     assert lockpath.read_bytes() == installed_bytes
     assert rel in owned and entry["owned_file_hashes"][rel] == installed_hash
@@ -2663,9 +2947,15 @@ def test_final_ledger_failure_keeps_write_ahead_authority_and_plain_retry_conver
     changed_core = changed / "claude" / "build-phase" / "core.md"
     changed_core.write_bytes(changed_core.read_bytes() + b"\nCHANGED-PAYLOAD\n")
     shutil.rmtree(changed / "claude" / "build-step")
+    initial_stage, initial_identity = _stage_release(
+        initial, tmp_path / "initial-stage", release_tag="v1.0.0", source_commit="1" * 40)
+    changed_stage, changed_identity = _stage_release(
+        changed, tmp_path / "changed-stage", release_tag="v2.0.0", source_commit="2" * 40)
+    changed_core = changed_stage / "claude" / "build-phase" / "core.md"
 
     home = tmp_path / "home"
-    assert _install(home, "claude", dist_dir=initial).returncode == 0
+    assert _install(home, "claude", dist_dir=initial_stage).returncode == 0
+    assert _ledger(home)["installs"]["claude"]["release_tag"] == initial_identity["release_tag"]
     ledger_path = home / ".skill-mesh-install.json"
     prior_ledger = ledger_path.read_bytes()
     target = home / DISCOVERY_SUBDIR["claude"] / "build-phase" / "core.md"
@@ -2675,7 +2965,7 @@ def test_final_ledger_failure_keeps_write_ahead_authority_and_plain_retry_conver
 
     failed_env = os.environ.copy()
     failed_env["SKILL_MESH_INSTALL_TEST_FAIL_LEDGER_PUBLISH"] = "always"
-    failed = _install(home, "claude", dist_dir=changed, env=failed_env)
+    failed = _install(home, "claude", dist_dir=changed_stage, env=failed_env)
     assert failed.returncode != 0
     assert target.read_bytes() == changed_core.read_bytes() != old_target
     assert not stale.exists(), "the stale delete should have occurred before final publication"
@@ -2690,12 +2980,20 @@ def test_final_ledger_failure_keeps_write_ahead_authority_and_plain_retry_conver
     assert transitions[stale_rel]["post_hash"] is None
     assert len(transitions) == len(write_ahead["actions"]), "transition paths must be bijective"
 
-    retry = _install(home, "claude", dist_dir=changed)
+    recovered_only = _install(home, "claude", dist_dir=tmp_path / "missing-dist")
+    assert recovered_only.returncode != 0
+    recovered_entry = _ledger(home)["installs"]["claude"]
+    for field in ("release_tag", "source_commit", "dist_checksums_sha256",
+                  "installed_at_utc", "installer_version"):
+        assert recovered_entry[field] == "unknown", field
+
+    retry = _install(home, "claude", dist_dir=changed_stage)
     assert retry.returncode == 0, f"plain recovery retry failed:\n{retry.stdout}\n{retry.stderr}"
     assert not write_ahead_path.exists(), "recovery record survived durable final authority"
     assert target.read_bytes() == changed_core.read_bytes()
     assert not stale.exists(), "stale path became an untracked orphan after recovery"
     entry = _ledger(home)["installs"]["claude"]
+    assert entry["release_tag"] == changed_identity["release_tag"]
     assert set(entry["owned_files"]) == set(entry["owned_file_hashes"])
     assert stale_rel not in entry["owned_file_hashes"]
 
@@ -3025,13 +3323,22 @@ def _open_deny_delete(path):
     return lambda: ctypes.windll.kernel32.CloseHandle(h)
 
 
-def test_uninstall_partial_removal_reconciles_ledger(one_skill_dist, tmp_path):
+@pytest.mark.parametrize("ledger_version", [1, 2])
+def test_uninstall_partial_removal_reconciles_ledger(ledger_version, one_skill_dist, tmp_path):
     """Uninstall interrupted partway (an owned file held with a delete-denying handle)
     must reconcile the ledger to list ONLY the owned files still present, so a retry
     resumes cleanly."""
     home = tmp_path / "home"
     r = _install(home, "claude", dist_dir=one_skill_dist)
     assert r.returncode == 0, r.stderr
+    ledger_path = home / ".skill-mesh-install.json"
+    if ledger_version == 1:
+        legacy = _ledger(home)
+        legacy["ledger_version"] = 1
+        for field in ("release_tag", "source_commit", "dist_checksums_sha256",
+                      "installed_at_utc", "installer_version"):
+            legacy["installs"]["claude"].pop(field)
+        ledger_path.write_text(json.dumps(legacy), encoding="utf-8")
     lockpath = home / DISCOVERY_SUBDIR["claude"] / "build-phase" / "core.md"
 
     closer = _open_deny_delete(lockpath)
@@ -3044,8 +3351,17 @@ def test_uninstall_partial_removal_reconciles_ledger(one_skill_dist, tmp_path):
 
     if ru.returncode == 0:
         pytest.skip("delete-denying handle did not interrupt the uninstall on this host")
-    led = json.loads((home / ".skill-mesh-install.json").read_text(encoding="utf-8"))
-    owned = led["installs"]["claude"]["owned_files"]
+    led = json.loads(ledger_path.read_text(encoding="utf-8"))
+    entry = led["installs"]["claude"]
+    assert led["ledger_version"] == ledger_version
+    identity_fields = {"release_tag", "source_commit", "dist_checksums_sha256",
+                       "installed_at_utc", "installer_version"}
+    if ledger_version == 2:
+        assert identity_fields <= set(entry)
+        assert {entry[field] for field in identity_fields} == {"unknown"}
+    else:
+        assert identity_fields.isdisjoint(entry)
+    owned = entry["owned_files"]
     # Reconciled: every listed owned file must still exist on disk (no ghost entries),
     # and the locked (un-removable) file must still be listed for a resumable retry.
     ghosts = [o for o in owned if not (home / Path(o.replace("/", "\\"))).exists()]
