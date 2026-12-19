@@ -25,6 +25,9 @@ tests/package-integrity/test_release_gates.py's
 test_no_tracked_dist_reds_on_planted_tracked_dist_file.
 """
 
+import hashlib
+import json
+import os
 import shutil
 import subprocess
 from pathlib import Path
@@ -58,15 +61,29 @@ def _run(args, timeout=1800):
     )
 
 
-def _git(args, cwd):
-    return subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, check=True)
+def _git(args, cwd, timeout=60):
+    env = os.environ.copy()
+    env.update({
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_TERMINAL_PROMPT": "0",
+    })
+    return subprocess.run(
+        ["git", *args], cwd=cwd, capture_output=True, text=True, check=True,
+        timeout=timeout, env=env,
+    )
 
 
 def _init_repo(root):
     root.mkdir(parents=True, exist_ok=True)
-    _git(["init", "-q"], root)
+    _git(["init", "-q", "--template="], root)
     _git(["config", "user.email", "t@example.com"], root)
     _git(["config", "user.name", "test"], root)
+    empty_hooks = root / ".test-git-hooks"
+    empty_hooks.mkdir()
+    _git(["config", "core.hooksPath", str(empty_hooks)], root)
+    _git(["config", "commit.gpgSign", "false"], root)
+    _git(["config", "tag.gpgSign", "false"], root)
     return root
 
 
@@ -86,6 +103,10 @@ def _parse_checksums(path):
     return _parse_checksums_text(path.read_text(encoding="utf-8"))
 
 
+def _read_identity(path):
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
 @pytest.fixture(scope="module")
 def source_repo(tmp_path_factory):
     """A throwaway git repo mirroring the CURRENT working tree (including this
@@ -96,6 +117,7 @@ def source_repo(tmp_path_factory):
     shutil.copytree(REPO_ROOT, root, dirs_exist_ok=True, ignore=_FIXTURE_IGNORE)
     _init_repo(root)
     _git(["add", "-A"], root)
+    _git(["commit", "-q", "--no-gpg-sign", "-m", "test release source"], root)
     return root
 
 
@@ -144,6 +166,7 @@ _UNSTAGED_README_TAIL = (
 def _stage_record(stage, result):
     """What a test needs from one run, captured before the next run clears it."""
     checksums = stage / "CHECKSUMS.txt"
+    identity = stage / "RELEASE-IDENTITY.json"
     return {
         "result": result,
         "has_dist_claude": (stage / "dist" / "claude").is_dir(),
@@ -159,6 +182,12 @@ def _stage_record(stage, result):
         if (stage / "README.md").is_file() else None,
         "checksums_text": checksums.read_text(encoding="utf-8")
         if checksums.is_file() else None,
+        "identity_bytes": identity.read_bytes() if identity.is_file() else None,
+        "provider_file_counts": {
+            provider.name: sum(1 for path in provider.rglob("*") if path.is_file())
+            for provider in sorted((stage / "dist").iterdir())
+            if provider.is_dir()
+        } if (stage / "dist").is_dir() else None,
     }
 
 
@@ -193,7 +222,7 @@ def _assert_ok(record, what):
 # Happy path: stage (tracked-only) + build + check + checksum
 # --------------------------------------------------------------------------- #
 
-def test_release_builds_stages_and_checksums(shared_release):
+def test_release_builds_stages_and_checksums(shared_release, source_repo):
     first = shared_release["first"]
     _assert_ok(first, "release")
 
@@ -212,6 +241,20 @@ def test_release_builds_stages_and_checksums(shared_release):
         "CHECKSUMS.txt must cover only dist/, not the staged source tree"
     for h in list(entries.values())[:5]:
         assert len(h) == 64 and all(c in "0123456789abcdef" for c in h)
+
+    assert first["identity_bytes"] is not None, "RELEASE-IDENTITY.json was not written"
+    assert not first["identity_bytes"].startswith(b"\xef\xbb\xbf")
+    assert b"\r\n" not in first["identity_bytes"], \
+        "release identity must use deterministic LF line endings"
+    identity = json.loads(first["identity_bytes"])
+    assert identity == {
+        "release_tag": None,
+        "source_commit": _git(["rev-parse", "HEAD"], source_repo).stdout.strip(),
+        "dist_checksums_sha256": hashlib.sha256(
+            first["checksums_text"].encode("utf-8")
+        ).hexdigest(),
+        "file_counts": first["provider_file_counts"],
+    }
 
 
 def test_release_stage_excludes_vcs_and_untracked_content(shared_release):
@@ -250,6 +293,9 @@ def test_release_is_reproducible_across_two_runs(shared_release):
     assert first["checksums_text"] is not None and second["checksums_text"] is not None
     assert first["checksums_text"] == second["checksums_text"], \
         "CHECKSUMS.txt differs across two runs over an unchanged tree"
+    assert first["identity_bytes"] is not None and second["identity_bytes"] is not None
+    assert first["identity_bytes"] == second["identity_bytes"], \
+        "RELEASE-IDENTITY.json differs across two runs over an unchanged commit"
 
 
 def test_release_checksums_unchanged_across_source_line_ending_variants(source_repo, tmp_path):
@@ -269,6 +315,7 @@ def test_release_checksums_unchanged_across_source_line_ending_variants(source_r
     (lf_variant / target_rel).write_bytes(normalized)
     (crlf_variant / target_rel).write_bytes(normalized.replace(b"\n", b"\r\n"))
     assert (lf_variant / target_rel).read_bytes() != (crlf_variant / target_rel).read_bytes()
+    _git(["tag", "--annotate", "--no-sign", "-m", "test release", "v1.2.3"], lf_variant)
 
     stage_lf = tmp_path / "stage-lf"
     stage_crlf = tmp_path / "stage-crlf"
@@ -283,6 +330,49 @@ def test_release_checksums_unchanged_across_source_line_ending_variants(source_r
         "dist/ checksums differ between an LF and a CRLF source checkout of the "
         "same content -- the generated artifact is not properly normalized"
     )
+    identity_lf = _read_identity(stage_lf / "RELEASE-IDENTITY.json")
+    identity_crlf = _read_identity(stage_crlf / "RELEASE-IDENTITY.json")
+    assert identity_lf["release_tag"] == "v1.2.3"
+    assert identity_crlf["release_tag"] is None, \
+        "an untagged source commit must record JSON null, never a guessed tag"
+    assert identity_lf["source_commit"] == identity_crlf["source_commit"]
+
+
+def test_release_refuses_staged_content_that_is_not_in_head(source_repo, tmp_path):
+    """Identity names HEAD, so checkout-index must never ship a different index."""
+    mutated = _clone_repo(source_repo, tmp_path / "staged-mutation")
+    readme = mutated / "README.md"
+    readme.write_bytes(readme.read_bytes() + b"\nstaged but not committed\n")
+    _git(["add", "README.md"], mutated)
+
+    stage = tmp_path / "stage"
+    r = _run(["-SourceRoot", str(mutated), "-StageDir", str(stage)])
+    assert r.returncode != 0
+    assert "index differs from head" in (r.stdout + r.stderr).lower()
+    assert not (stage / "RELEASE-IDENTITY.json").exists()
+    assert not (stage / "CHECKSUMS.txt").exists()
+
+
+@pytest.mark.parametrize("tag_case", ["lightweight", "non-release", "multiple"])
+def test_release_rejects_invalid_exact_tag_provenance(source_repo, tmp_path, tag_case):
+    tagged = _clone_repo(source_repo, tmp_path / tag_case)
+    if tag_case == "lightweight":
+        _git(["tag", "v1.2.3"], tagged)
+        expected = "lightweight"
+    elif tag_case == "non-release":
+        _git(["tag", "--annotate", "--no-sign", "-m", "not release", "checkpoint"], tagged)
+        expected = "not a release-semver tag"
+    else:
+        _git(["tag", "--annotate", "--no-sign", "-m", "first", "v1.2.3"], tagged)
+        _git(["tag", "--annotate", "--no-sign", "-m", "second", "v1.2.4"], tagged)
+        expected = "multiple exact release tags"
+
+    stage = tmp_path / "stage"
+    r = _run(["-SourceRoot", str(tagged), "-StageDir", str(stage)])
+    assert r.returncode != 0
+    assert expected in (r.stdout + r.stderr).lower()
+    assert not (stage / "RELEASE-IDENTITY.json").exists()
+    assert not (stage / "CHECKSUMS.txt").exists()
 
 
 # --------------------------------------------------------------------------- #
@@ -297,6 +387,7 @@ def test_release_check_catches_a_tracked_dist_file(source_repo, tmp_path):
     leaked_dir.mkdir(parents=True)
     (leaked_dir / "leaked.md").write_text("should never ship", encoding="utf-8")
     _git(["add", "-f", "dist/claude/leaked.md"], mutated)
+    _git(["commit", "-q", "--no-gpg-sign", "-m", "plant tracked dist"], mutated)
 
     stage = tmp_path / "stage"
     r = _run(["-SourceRoot", str(mutated), "-StageDir", str(stage)])
@@ -323,6 +414,7 @@ def test_release_aborts_and_writes_no_checksums_on_a_broken_link(source_repo, tm
     text += "\n\nSee the [planted broken link](documentation/DOES_NOT_EXIST_PLANTED.md).\n"
     readme.write_text(text, encoding="utf-8")
     _git(["add", "README.md"], mutated)
+    _git(["commit", "-q", "--no-gpg-sign", "-m", "plant broken link"], mutated)
 
     stage = tmp_path / "stage"
     r = _run(["-SourceRoot", str(mutated), "-StageDir", str(stage)])
@@ -331,6 +423,27 @@ def test_release_aborts_and_writes_no_checksums_on_a_broken_link(source_repo, tm
     assert "FAILED" in combined or "package-integrity" in combined.lower()
     assert not (stage / "CHECKSUMS.txt").exists(), \
         "checksums were written despite a failing package-integrity gate"
+
+
+def test_identity_write_failure_leaves_no_checksum_manifest(source_repo, tmp_path):
+    """A tracked directory at the identity path makes the real final write fail.
+
+    This exercises production finalization without a test-only failure seam and
+    proves CHECKSUMS.txt is not created before identity completion.
+    """
+    mutated = _clone_repo(source_repo, tmp_path / "identity-write-failure")
+    blocker = mutated / "RELEASE-IDENTITY.json" / "blocked.txt"
+    blocker.parent.mkdir()
+    blocker.write_text("force identity path to remain a directory", encoding="utf-8")
+    _git(["add", "RELEASE-IDENTITY.json/blocked.txt"], mutated)
+    _git(["commit", "-q", "--no-gpg-sign", "-m", "block identity write"], mutated)
+
+    stage = tmp_path / "stage"
+    r = _run(["-SourceRoot", str(mutated), "-StageDir", str(stage)])
+    assert r.returncode != 0, "release unexpectedly survived an identity-write failure"
+    assert (stage / "RELEASE-IDENTITY.json").is_dir()
+    assert not (stage / "CHECKSUMS.txt").exists(), \
+        "checksum manifest was exposed before release identity completed"
 
 
 # --------------------------------------------------------------------------- #

@@ -39,47 +39,20 @@ $ErrorActionPreference = 'Stop'
 
 $TOOLS_DIR = $PSScriptRoot
 $REPO_ROOT = Split-Path -Parent $TOOLS_DIR
+. (Join-Path $TOOLS_DIR 'skill-mesh-router-shim.ps1')
 
 if ([string]::IsNullOrWhiteSpace($RuntimeRouter)) {
     $RuntimeRouter = Join-Path $REPO_ROOT 'runtime\skill-router.ps1'
 }
-$RuntimeRouter = [System.IO.Path]::GetFullPath($RuntimeRouter)
-if (-not (Test-Path -LiteralPath $RuntimeRouter)) {
-    throw "gen-router-shim: canonical runtime router not found at $RuntimeRouter"
+$artifact = New-SkillMeshRouterShimArtifact -TargetRouter $RuntimeRouter
+if (-not (Test-Path -LiteralPath $artifact.TargetRouter)) {
+    throw "gen-router-shim: canonical runtime router not found at $($artifact.TargetRouter)"
 }
 
 $shimDir = Join-Path (Join-Path $Destination '.claude') 'lib'
 New-Item -ItemType Directory -Path $shimDir -Force | Out-Null
 $shimPath = Join-Path $shimDir 'skill-router.ps1'
 
-# Escape single quotes for embedding in a single-quoted PowerShell string literal.
-$escapedTarget = $RuntimeRouter.Replace("'", "''")
-
-$shimLines = @(
-    '<#',
-    '  GENERATED compatibility shim -- do not edit.',
-    '  Legacy path .claude/lib/skill-router.ps1 delegating to the canonical',
-    '  runtime/skill-router.ps1. Emitted by tools/gen-router-shim.ps1.',
-    '#>',
-    'Set-StrictMode -Version Latest',
-    "`$ErrorActionPreference = 'Stop'",
-    "",
-    "# Canonical neutral router this shim forwards to (baked at generation time).",
-    "`$targetRouter = '$escapedTarget'",
-    "if (-not (Test-Path -LiteralPath `$targetRouter)) {",
-    "    [Console]::Error.WriteLine(`"skill-router shim: canonical router not found at `$targetRouter`")",
-    "    exit 3",
-    "}",
-    "",
-    "`$psExe = (Get-Process -Id `$PID).Path",
-    "if ([string]::IsNullOrWhiteSpace(`$psExe)) { `$psExe = 'powershell' }",
-    "",
-    "# Forward every argument verbatim and preserve the router's exit code.",
-    "& `$psExe -NoProfile -NonInteractive -File `$targetRouter @args",
-    "exit `$LASTEXITCODE"
-)
-
-$shimContent = ($shimLines -join [Environment]::NewLine) + [Environment]::NewLine
-[System.IO.File]::WriteAllText($shimPath, $shimContent, [System.Text.UTF8Encoding]::new($false))
+[System.IO.File]::WriteAllBytes($shimPath, $artifact.Bytes)
 
 Write-Host $shimPath

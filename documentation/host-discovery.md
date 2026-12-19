@@ -161,6 +161,12 @@ registries"). Concretely:
   writes a `CLAUDE.md` or an `AGENTS.md` — the only file it writes outside a discovery
   root is its own ownership ledger, `<Home>/.skill-mesh-install.json`. Instruction
   files and skill implementations are produced and located by different mechanisms.
+- That ledger's schema 2 provider entries bind the owned tree to the verified release label,
+  source commit and distribution-checksum hash from `RELEASE-IDENTITY.json`, and
+  record the UTC install time and installer version. Schema 1 remains readable for
+  upgrades and uninstall; an actual install is the only operation that promotes it
+  to schema 2. The literal value `unknown` is an explicit absence of release
+  identity, not evidence that a tag was discovered by some other mechanism.
 - A host that runtime-injects a `CLAUDE.md` (for example a Copilot CLI that exposes
   a host-side skill registry from it) is exhibiting *host integration*, not native
   skill installation. That behavior is data about instruction loading, never proof

@@ -633,12 +633,14 @@ function Get-LedgerPath([string]$homeAbs) {
 function New-EmptyLedger {
     return [PSCustomObject]@{
         tool           = 'skill-mesh'
-        ledger_version = 1
+        ledger_version = 2
         installs       = [PSCustomObject]@{}
     }
 }
 
-$LEDGER_VERSION = 1
+$LEDGER_VERSION = 2
+$LEDGER_VERSIONS_SUPPORTED = @(1, 2)
+$INSTALLER_VERSION = '2'
 
 # Read-Ledger sets this to 'absent' (no ledger file -> never installed), 'corrupt'
 # (a ledger file exists but is unparseable / old-shape / wrong version -> tracking
@@ -686,14 +688,209 @@ function Read-Ledger([string]$homeAbs) {
         return (New-EmptyLedger)
     }
     $ver = Get-Field $parsed 'ledger_version'
-    if ($null -eq $ver -or ([string]$ver) -ne ([string]$LEDGER_VERSION)) {
+    if ($null -eq $ver -or
+        -not (@($LEDGER_VERSIONS_SUPPORTED | ForEach-Object { [string]$_ }) -contains [string]$ver)) {
         [Console]::Error.WriteLine(
             "install-skill-mesh: WARNING -- ledger at $path has ledger_version '$ver' " +
-            "(expected $LEDGER_VERSION); refusing to trust an unknown schema (treating as CORRUPT).")
+            "(expected 1 or 2); refusing to trust an unknown schema (treating as CORRUPT).")
         $script:LedgerStatus = 'corrupt'
         return (New-EmptyLedger)
     }
     return $parsed
+}
+
+function New-InstallIdentity([string]$releaseTag = 'unknown', [string]$sourceCommit = 'unknown',
+        [string]$distChecksumsSha256 = 'unknown', [string]$installedAtUtc = 'unknown',
+        [string]$installerVersion = 'unknown') {
+    return [PSCustomObject]@{
+        release_tag           = $releaseTag
+        source_commit         = $sourceCommit
+        dist_checksums_sha256 = $distChecksumsSha256
+        installed_at_utc      = $installedAtUtc
+        installer_version     = $installerVersion
+    }
+}
+
+function Get-SafeIdentityText($value, [string]$kind) {
+    if ($null -eq $value -or -not ($value -is [string])) { return 'unknown' }
+    $text = [string]$value
+    if ([string]::IsNullOrWhiteSpace($text) -or $text.Length -gt 256 -or
+        $text -match '[\x00-\x1f\x7f]') { return 'unknown' }
+    if ($kind -ceq 'tag') {
+        # Keep this grammar aligned with release.ps1's $releaseSemverPattern.
+        $prereleaseIdentifier = '(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)'
+        $releaseSemverPattern = ('^v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)' +
+            '(?:-' + $prereleaseIdentifier + '(?:\.' + $prereleaseIdentifier + ')*)?' +
+            '(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$')
+        if ($text -notmatch $releaseSemverPattern) { return 'unknown' }
+    }
+    if ($kind -ceq 'commit' -and $text -cnotmatch '^[0-9a-f]{40}$') { return 'unknown' }
+    if ($kind -ceq 'sha256' -and $text -cnotmatch '^[0-9a-f]{64}$') { return 'unknown' }
+    return $text
+}
+
+function Get-BytesSha256([byte[]]$bytes) {
+    $sha256 = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        return (-join @($sha256.ComputeHash($bytes) | ForEach-Object { $_.ToString('x2') }))
+    } finally {
+        $sha256.Dispose()
+    }
+}
+
+function Get-ReleaseInstallIdentity([string]$sourceDir, $pairs) {
+    # A release stage has RELEASE-IDENTITY.json beside dist/, while an on-the-fly
+    # build and an ordinary developer dist/ have no identity. Identity values are
+    # ledger labels only: they never participate in path construction or authority.
+    $identity = New-InstallIdentity -InstalledAtUtc `
+        ([DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ss.fffZ', [Globalization.CultureInfo]::InvariantCulture)) `
+        -InstallerVersion $INSTALLER_VERSION
+    if ([string]::IsNullOrWhiteSpace($DistDir)) { return $identity }
+    $distRoot = Split-Path -Parent $sourceDir
+    $stageRoot = Split-Path -Parent $distRoot
+    if ([string]::IsNullOrWhiteSpace($stageRoot)) { return $identity }
+    $identityPath = Join-Path $stageRoot 'RELEASE-IDENTITY.json'
+    $checksumsPath = Join-Path $stageRoot 'CHECKSUMS.txt'
+    if (-not (Test-Path -LiteralPath $identityPath -PathType Leaf) -or
+        -not (Test-Path -LiteralPath $checksumsPath -PathType Leaf)) { return $identity }
+    $identityItem = Get-Item -LiteralPath $identityPath -Force
+    $checksumsItem = Get-Item -LiteralPath $checksumsPath -Force
+    if (($identityItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0 -or
+        ($checksumsItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+        [Console]::Error.WriteLine(
+            "install-skill-mesh: WARNING -- release identity metadata is a reparse point; recording identity as unknown.")
+        return $identity
+    }
+    try {
+        $parsed = [System.IO.File]::ReadAllText($identityPath, [System.Text.Encoding]::UTF8) |
+            ConvertFrom-Json
+        $expectedChecksumHash = Get-SafeIdentityText `
+            (Get-Field $parsed 'dist_checksums_sha256') 'sha256'
+        # Hash and parse ONE byte snapshot. A replace between separate reads must
+        # never let one manifest authenticate the records from another.
+        $checksumBytes = [System.IO.File]::ReadAllBytes($checksumsPath)
+        if ($expectedChecksumHash -ceq 'unknown' -or
+            (Get-BytesSha256 $checksumBytes) -cne $expectedChecksumHash) {
+            throw 'CHECKSUMS.txt does not match RELEASE-IDENTITY.json.'
+        }
+
+        $expectedFiles = @{}
+        $strictUtf8 = New-Object System.Text.UTF8Encoding($false, $true)
+        $checksumText = $strictUtf8.GetString($checksumBytes)
+        foreach ($line in @($checksumText -split "`r?`n")) {
+            if ([string]::IsNullOrWhiteSpace($line) -or $line.StartsWith('#')) { continue }
+            if ($line -cnotmatch '^([0-9a-f]{64})  (dist/[^\\]+)$') {
+                throw 'CHECKSUMS.txt contains a malformed record.'
+            }
+            $recordedHash = [string]$Matches[1]
+            $rel = [string]$Matches[2]
+            if ($rel -match '(^|/)\.\.(/|$)' -or $expectedFiles.ContainsKey($rel)) {
+                throw 'CHECKSUMS.txt contains an unsafe or duplicate record.'
+            }
+            $expectedFiles[$rel] = $recordedHash
+        }
+        # $pairs is the frozen source snapshot. These exact hashes are required
+        # again by transaction source checks and post-copy verification.
+        $actualFiles = @{}
+        foreach ($pair in @($pairs)) {
+            $rel = ([string]$pair[0]).Substring($stageRoot.Length).TrimStart('\', '/') -replace '\\', '/'
+            $actualFiles[$rel] = [string]$pair[3]
+        }
+        $providerPrefix = "dist/$Provider/"
+        $expectedProviderFiles = @{}
+        foreach ($rel in @($expectedFiles.Keys)) {
+            if (([string]$rel).StartsWith($providerPrefix, [System.StringComparison]::Ordinal)) {
+                $expectedProviderFiles[$rel] = [string]$expectedFiles[$rel]
+            }
+        }
+        if ($expectedProviderFiles.Count -ne $actualFiles.Count) {
+            throw 'CHECKSUMS.txt does not cover the selected profile file set.'
+        }
+        foreach ($rel in $actualFiles.Keys) {
+            if (-not $expectedProviderFiles.ContainsKey($rel) -or
+                [string]$expectedProviderFiles[$rel] -cne [string]$actualFiles[$rel]) {
+                throw 'a distribution file does not match CHECKSUMS.txt.'
+            }
+        }
+
+        # The recorded digest names the bundle-wide CHECKSUMS manifest, so trust it
+        # only after the complete dist tree matches. The selected profile remains
+        # independently bound to $pairs above; this full walk cannot substitute for
+        # the frozen hashes the transaction will install.
+        $actualDistFiles = @{}
+        foreach ($file in @(Get-ChildItem -LiteralPath $distRoot -Recurse -File)) {
+            $rel = ($file.FullName.Substring($stageRoot.Length).TrimStart('\', '/') -replace '\\', '/')
+            $actualDistFiles[$rel] = Get-SkillMeshFileSha256 $file.FullName
+        }
+        if ($actualDistFiles.Count -ne $expectedFiles.Count) {
+            throw 'CHECKSUMS.txt does not cover the complete distribution file set.'
+        }
+        foreach ($rel in $actualDistFiles.Keys) {
+            if (-not $expectedFiles.ContainsKey($rel) -or
+                [string]$expectedFiles[$rel] -cne [string]$actualDistFiles[$rel]) {
+                throw 'the complete distribution tree does not match CHECKSUMS.txt.'
+            }
+        }
+
+        $identity.release_tag = Get-SafeIdentityText (Get-Field $parsed 'release_tag') 'tag'
+        $identity.source_commit = Get-SafeIdentityText (Get-Field $parsed 'source_commit') 'commit'
+        $identity.dist_checksums_sha256 = $expectedChecksumHash
+    } catch {
+        [Console]::Error.WriteLine(
+            "install-skill-mesh: WARNING -- release identity could not be verified; recording identity as unknown.")
+    }
+    return $identity
+}
+
+function Test-InstallPayloadMatchesPrior($pairs, $priorOwnedRels, $priorOwnedHashes) {
+    if ($null -eq $priorOwnedHashes -or @($pairs).Count -ne @($priorOwnedRels).Count) {
+        return $false
+    }
+    $seen = New-CIStringSet
+    foreach ($pair in @($pairs)) {
+        $rel = [string]$pair[2]
+        if (-not $seen.Add($rel) -or
+            [string](Get-OwnedHash $priorOwnedHashes $rel) -cne [string]$pair[3]) {
+            return $false
+        }
+    }
+    return $true
+}
+
+function Test-ValidInstallTimestamp($value) {
+    if (-not ($value -is [string])) { return $false }
+    $parsed = [DateTime]::MinValue
+    return [DateTime]::TryParseExact(
+        [string]$value,
+        'yyyy-MM-ddTHH:mm:ss.fffZ',
+        [Globalization.CultureInfo]::InvariantCulture,
+        ([Globalization.DateTimeStyles]::AssumeUniversal -bor
+         [Globalization.DateTimeStyles]::AdjustToUniversal),
+        [ref]$parsed)
+}
+
+function Convert-LedgerToCurrentSchema($ledger) {
+    $sourceVersion = [string](Get-Field $ledger 'ledger_version')
+    foreach ($property in @($ledger.installs.PSObject.Properties)) {
+        if (-not ($property.Value -is [System.Management.Automation.PSCustomObject])) {
+            continue
+        }
+        foreach ($field in @('release_tag', 'source_commit', 'dist_checksums_sha256',
+                             'installed_at_utc', 'installer_version')) {
+            if ($sourceVersion -eq '1') {
+                # Schema 1 never owned identity metadata. Hand-added values can be
+                # downgrade residue or fabrication, so promotion must not retain any
+                # of them, including on provider entries untouched by this install.
+                $property.Value | Add-Member -NotePropertyName $field `
+                    -NotePropertyValue 'unknown' -Force
+            } elseif ($null -eq $property.Value.PSObject.Properties[$field]) {
+                $property.Value | Add-Member -NotePropertyName $field `
+                    -NotePropertyValue 'unknown' -Force
+            }
+        }
+    }
+    $ledger.ledger_version = $LEDGER_VERSION
+    return $ledger
 }
 
 function Write-Ledger([string]$homeAbs, $ledger) {
@@ -968,7 +1165,12 @@ function Invoke-InstallWriteAheadRecovery([string]$homeAbs, $ledger) {
         }
     }
     $subdir = [string]$DISCOVERY_SUBDIR[$Provider]
-    $recoveredEntry = New-InstallEntry $Provider $subdir $recoveredRels $createdDirs $recoveredHashes
+    # Recovery can retain old pre-images beside incoming post-images. Until a later
+    # complete install verifies the whole payload, that mixed tree has no release
+    # identity or install time it can truthfully claim.
+    $recordIdentity = New-InstallIdentity
+    $recoveredEntry = New-InstallEntry $Provider $subdir $recoveredRels $createdDirs `
+        $recoveredHashes $recordIdentity
 
     # The process may have stopped after publishing the record but before touching a
     # payload. In that exact pre-state there is no recovery ledger to publish; drop
@@ -990,6 +1192,7 @@ function Invoke-InstallWriteAheadRecovery([string]$homeAbs, $ledger) {
         }
         throw 'install-skill-mesh: REFUSING write-ahead recovery -- normal ledger changed outside the recorded operation.'
     }
+    $ledger = Convert-LedgerToCurrentSchema $ledger
     Set-InstallEntry $ledger $Provider $recoveredEntry
     Write-Ledger $homeAbs $ledger
     if (-not (Test-InstallEntryEquals (Get-InstallEntry $ledger $Provider) $recoveredEntry $Provider $subdir $homeAbs)) {
@@ -1193,17 +1396,31 @@ function New-OwnedHashMap($ownedRels, $hashes) {
     return $map
 }
 
-function New-InstallEntry([string]$provider, [string]$subdir, $ownedRels, $createdDirs, $ownedHashes) {
+function New-InstallEntry([string]$provider, [string]$subdir, $ownedRels, $createdDirs,
+        $ownedHashes, $identity = $null) {
     $cleanOwned = @(@($ownedRels) |
         Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) } |
         Sort-Object -Unique)
-    return [PSCustomObject]@{
+    $entry = [PSCustomObject]@{
         provider         = $provider
         discovery_subdir = $subdir
         owned_files      = $cleanOwned
         owned_file_hashes = New-OwnedHashMap $cleanOwned $ownedHashes
         created_dirs     = Select-CleanRels $createdDirs
     }
+    if ($null -ne $identity) {
+        $entry | Add-Member -NotePropertyName release_tag `
+            -NotePropertyValue ([string](Get-Field $identity 'release_tag' 'unknown'))
+        $entry | Add-Member -NotePropertyName source_commit `
+            -NotePropertyValue ([string](Get-Field $identity 'source_commit' 'unknown'))
+        $entry | Add-Member -NotePropertyName dist_checksums_sha256 `
+            -NotePropertyValue ([string](Get-Field $identity 'dist_checksums_sha256' 'unknown'))
+        $entry | Add-Member -NotePropertyName installed_at_utc `
+            -NotePropertyValue ([string](Get-Field $identity 'installed_at_utc' 'unknown'))
+        $entry | Add-Member -NotePropertyName installer_version `
+            -NotePropertyValue ([string](Get-Field $identity 'installer_version' 'unknown'))
+    }
+    return $entry
 }
 
 function New-TrackedDir([string]$absDir, [string]$homeAbs, $createdSet) {
@@ -1485,8 +1702,11 @@ function Invoke-Uninstall([string]$homeAbs) {
         foreach ($rel in $remaining) {
             $reconciledHashes[$rel] = Get-OwnedHash $validHashes ([string]$rel)
         }
+        $reconcileIdentity = if ([string](Get-Field $ledger 'ledger_version') -eq '2') {
+            New-InstallIdentity
+        } else { $null }
         $reconciled = New-InstallEntry $Provider $subdir $remaining `
-            @(Get-Field $entry 'created_dirs' @()) $reconciledHashes
+            @(Get-Field $entry 'created_dirs' @()) $reconciledHashes $reconcileIdentity
         Set-InstallEntry $ledger $Provider $reconciled
         Write-Ledger $homeAbs $ledger
         throw
@@ -1514,6 +1734,9 @@ function Invoke-Uninstall([string]$homeAbs) {
 function Invoke-Install([string]$homeAbs) {
     $script:ForceBackupCertificateRoot = $null
     $ledger = Read-Ledger $homeAbs
+    # Preserve the schema actually read. Recovery and eventual promotion may return
+    # a schema-2 object, but schema 1 never owned trustworthy identity timestamps.
+    $sourceLedgerVersion = [string](Get-Field $ledger 'ledger_version')
     # Consume a durable predecessor record before deriving normal overwrite/stale
     # authority. This makes a plain retry converge without -Force after a final
     # ledger publication failure.
@@ -1526,6 +1749,7 @@ function Invoke-Install([string]$homeAbs) {
     $priorDirs = if ($null -ne $prior) { @(Get-Field $prior 'created_dirs' @()) } else { @() }
 
     $stageDir = ''
+    $installIdentity = New-InstallIdentity
     try {
         # ================= VALIDATE (no change to the install home) =============
         $resolved = Resolve-SourceProfileDir $Provider
@@ -1632,6 +1856,26 @@ function Invoke-Install([string]$homeAbs) {
             } else {
                 $foreign += $rel
             }
+        }
+
+        $installIdentity = Get-ReleaseInstallIdentity $sourceDir $pairs
+
+        $priorInstalledAt = if ($null -ne $prior) {
+            Get-Field $prior 'installed_at_utc' 'unknown'
+        } else { 'unknown' }
+        if ($sourceLedgerVersion -ceq '2' -and
+            $null -ne $prior -and
+            (Test-ValidInstallTimestamp $priorInstalledAt) -and
+            [string](Get-Field $prior 'release_tag' 'unknown') -ceq $installIdentity.release_tag -and
+            [string](Get-Field $prior 'source_commit' 'unknown') -ceq $installIdentity.source_commit -and
+            [string](Get-Field $prior 'dist_checksums_sha256' 'unknown') -ceq
+                $installIdentity.dist_checksums_sha256 -and
+            [string](Get-Field $prior 'installer_version' 'unknown') -ceq
+                $installIdentity.installer_version -and
+            (Test-InstallPayloadMatchesPrior $pairs $priorOwnedRel $priorOwnedHashes)) {
+            # Preserve the timestamp only for a byte-identical reinstall of the same
+            # identity. Unknown labels alone never make different payloads identical.
+            $installIdentity.installed_at_utc = [string]$priorInstalledAt
         }
 
         if ($foreign.Count -gt 0) {
@@ -1803,6 +2047,11 @@ function Invoke-Install([string]$homeAbs) {
                 # for a retry and never grants directory-deletion authority.
                 created_dirs         = @($createdSet | Sort-Object)
                 actions              = @($writeAheadActions | Sort-Object -Property rel_path)
+                release_tag          = $installIdentity.release_tag
+                source_commit        = $installIdentity.source_commit
+                dist_checksums_sha256 = $installIdentity.dist_checksums_sha256
+                installed_at_utc     = $installIdentity.installed_at_utc
+                installer_version    = $installIdentity.installer_version
             }
             Write-InstallWriteAhead $homeAbs $writeAheadRecord
             $writeAheadPublished = $true
@@ -1965,7 +2214,9 @@ function Invoke-Install([string]$homeAbs) {
                 $ownedFinal += $rel
                 $ownedFinalHashes[$rel] = [string]$pair[3]
             }
-            $entry = New-InstallEntry $Provider $subdir $ownedFinal $createdSet $ownedFinalHashes
+            $entry = New-InstallEntry $Provider $subdir $ownedFinal $createdSet `
+                $ownedFinalHashes $installIdentity
+            $ledger = Convert-LedgerToCurrentSchema $ledger
             Set-InstallEntry $ledger $Provider $entry
             Write-Ledger $homeAbs $ledger
             if ($writeAheadPublished) {
@@ -2015,7 +2266,9 @@ function Invoke-Install([string]$homeAbs) {
                     $recoveredHashes[$rel] = $oldHash
                 }
             }
-            $entry = New-InstallEntry $Provider $subdir $recovered $createdSet $recoveredHashes
+            $entry = New-InstallEntry $Provider $subdir $recovered $createdSet `
+                $recoveredHashes (New-InstallIdentity)
+            $ledger = Convert-LedgerToCurrentSchema $ledger
             Set-InstallEntry $ledger $Provider $entry
             Write-Ledger $homeAbs $ledger
             throw

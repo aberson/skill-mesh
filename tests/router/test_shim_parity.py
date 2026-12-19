@@ -8,6 +8,8 @@ the shim into a temp directory and proves it delegates to runtime/skill-router.p
 with byte-identical dry-run stdout and the same exit code -- i.e. no behavior loss.
 """
 import os
+import base64
+import hashlib
 import shutil
 import subprocess
 from pathlib import Path
@@ -18,6 +20,7 @@ PWSH = shutil.which("powershell")
 REPO_ROOT = Path(__file__).resolve().parents[2]
 ROUTER_PATH = REPO_ROOT / "runtime" / "skill-router.ps1"
 GENERATOR_PATH = REPO_ROOT / "tools" / "gen-router-shim.ps1"
+RENDERER_PATH = REPO_ROOT / "tools" / "skill-mesh-router-shim.ps1"
 
 HOST_MARKERS = [
     "CLAUDECODE",
@@ -48,8 +51,90 @@ def _run_file(script, args, env):
     )
 
 
+def _expected_bytes(target):
+    escaped = str(target).replace("'", "''")
+    lines = [
+        "<#",
+        "  GENERATED compatibility shim -- do not edit.",
+        "  Legacy path ." + "claude/lib/skill-router.ps1 delegating to the canonical",
+        "  runtime/skill-router.ps1. Emitted by tools/gen-router-shim.ps1.",
+        "#>",
+        "Set-StrictMode -Version Latest",
+        "$ErrorActionPreference = 'Stop'",
+        "",
+        "# Canonical neutral router this shim forwards to (baked at generation time).",
+        f"$targetRouter = '{escaped}'",
+        "if (-not (Test-Path -LiteralPath $targetRouter)) {",
+        '    [Console]::Error.WriteLine("skill-router shim: canonical router not found at $targetRouter")',
+        "    exit 3",
+        "}",
+        "",
+        "$psExe = (Get-Process -Id $PID).Path",
+        "if ([string]::IsNullOrWhiteSpace($psExe)) { $psExe = 'powershell' }",
+        "",
+        "# Forward every argument verbatim and preserve the router's exit code.",
+        "& $psExe -NoProfile -NonInteractive -File $targetRouter @args",
+        "exit $LASTEXITCODE",
+    ]
+    return ("\r\n".join(lines) + "\r\n").encode("utf-8")
+
+
+def _render_bytes(target, cwd=None):
+    env = os.environ.copy()
+    env["SKILL_MESH_TEST_ROUTER_TARGET"] = str(target)
+    command = (
+        ". '" + str(RENDERER_PATH).replace("'", "''") + "'; "
+        "$artifact = New-SkillMeshRouterShimArtifact "
+        "-TargetRouter $env:SKILL_MESH_TEST_ROUTER_TARGET; "
+        "[Convert]::ToBase64String($artifact.Bytes)"
+    )
+    result = subprocess.run(
+        [PWSH, "-NoProfile", "-NonInteractive", "-Command", command],
+        cwd=cwd, env=env, capture_output=True, text=True,
+    )
+    assert result.returncode == 0, result.stderr + result.stdout
+    return base64.b64decode(result.stdout.strip())
+
+
 def test_generator_exists():
     assert GENERATOR_PATH.is_file(), f"missing generator: {GENERATOR_PATH}"
+
+
+def test_renderer_golden_bytes_hash_encoding_newlines_and_escape():
+    target = r"C:\router's\runtime\skill-router.ps1"
+    rendered = _render_bytes(target)
+    expected = _expected_bytes(target)
+    assert rendered == expected
+    assert hashlib.sha256(rendered).hexdigest() == (
+        "a552896637a90f19a58df0e96899035c41f71ef054d402894597b866aaf82077"
+    )
+    assert not rendered.startswith(b"\xef\xbb\xbf")
+    assert rendered.endswith(b"\r\n")
+    assert b"\n" not in rendered.replace(b"\r\n", b"")
+    assert b"C:\\router''s\\runtime\\skill-router.ps1" in rendered
+
+
+def test_renderer_is_pure_when_dot_sourced(tmp_path):
+    before = sorted(path.relative_to(tmp_path) for path in tmp_path.rglob("*"))
+    command = ". '" + str(RENDERER_PATH).replace("'", "''") + "'"
+    result = subprocess.run(
+        [PWSH, "-NoProfile", "-NonInteractive", "-Command", command],
+        cwd=tmp_path, capture_output=True, text=True,
+    )
+    assert result.returncode == 0, result.stderr + result.stdout
+    assert result.stdout == ""
+    assert before == sorted(path.relative_to(tmp_path) for path in tmp_path.rglob("*"))
+
+
+def test_generator_and_renderer_are_byte_identical(tmp_path):
+    gen = _run_file(
+        GENERATOR_PATH,
+        ["-Destination", str(tmp_path), "-RuntimeRouter", str(ROUTER_PATH)],
+        os.environ.copy(),
+    )
+    assert gen.returncode == 0, gen.stderr + gen.stdout
+    shim = tmp_path / ".claude" / "lib" / "skill-router.ps1"
+    assert shim.read_bytes() == _render_bytes(ROUTER_PATH)
 
 
 def test_shim_generates_at_legacy_path(tmp_path):
