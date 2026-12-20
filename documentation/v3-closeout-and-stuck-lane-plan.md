@@ -97,6 +97,13 @@ and reviewer or quota shortages are recurring causes
   `<dir>/.claude/lib/skill-router.ps1`, a thin launcher that forwards to a runtime router.
   The installer does not call it. The coding root's copy still targets release v2.0.1.
   Tests: `tests/router/test_shim_parity.py`, `tests/package-integrity/test_cutover_handoff.py`.
+- **Step 16 base after Step 5 (merge `73bfd71`).**
+  `tools/skill-mesh-router-shim.ps1` owns the exact shim bytes; the generator uses it and
+  `tools/inspect-host-install.ps1` compares those bytes using a verifier-trusted allowed
+  shim home. The installer still writes ledger schema 2, has no `-RouterShimHome`, does
+  not own `runtime/skill-router.ps1`, and has no `router_shims` or `shared_runtime`
+  ledger fields. The verifier's temporary ledger- or entry-scoped shim-record reader
+  is compatibility code, not Step 16 ownership.
 - **Review-deep prompts.** There are no separate lens prompt files; the lens prompts are
   inline in `skills/review-deep/core.md` and `skills/review-deep/providers/{claude,codex,gpt}.md`.
 - **Depends on.** The step field exists (`skills/plan-feature/core.md` lines 120, 124;
@@ -169,8 +176,8 @@ operator handles that at install time).
 | `skills/build-step/core.md`, `providers/{claude,codex,gpt}.md` | Land the Astra-only diagnosis arm; add the SAFETY block; add the reviewer-shortage ladder and two outcome reasons | F6; no automatic Fable; piece C | Branch diff exists; lines 128, 715-723, 746 read |
 | `skills/review-deep/core.md`, `skills/review-deep/providers/{claude,codex,gpt}.md` | SAFETY block | F6 | `plan.md` patch list row F6; no separate lens prompt files exist |
 | `tools/release.ps1` | Write a release identity file beside `CHECKSUMS.txt` | Tag cannot be proven from bytes | Line 286 read |
-| `tools/install-skill-mesh.ps1` | Ledger schema 2 with release identity; default `-Companions core`; regenerates a recorded router shim | Provable installs; companion Step 20; redline D6 | Lines 179-180, 636, 688, 699, 1196 read |
-| Ledger schema (shared) | `ledger_version` 1 to 2 | Every reader must accept both | Searched 2026-12-02: four strict readers (`install-skill-mesh.ps1`, `inspect-host-install.ps1`, `probe-codex-skills.ps1`, `migrate-legacy-install.ps1`) and four test files, listed in section 2. Step 4 changes all of them together |
+| `tools/install-skill-mesh.ps1` | Ledger schema 2 with release identity and default `-Companions core`; Step 16 adds schema 3, shared runtime ownership and recorded shim regeneration | Provable installs; companion Step 20; redline D6; operator design A, 2026-12-19 | Schema 2 and absent Step 16 fields verified at merge `73bfd71` |
+| Ledger schema (shared) | Step 4 moves `ledger_version` 1 to 2; Step 16 moves 2 to 3 for top-level shim and runtime ownership | Every reader must accept supported prior versions and the new one | Four readers at merge `73bfd71`: `install-skill-mesh.ps1`, `inspect-host-install.ps1`, `probe-codex-skills.ps1`, `migrate-legacy-install.ps1`; Step 16 updates all four and their tests |
 | `tools/inspect-host-install.ps1` | Accepts schema 1 and 2 (Step 4); `-VerifyInstall`, several homes (Step 5) | One check for both hosts | Lines 117-127, 178, 536-537 read |
 | `skills/build-phase/core.md`, `providers/{codex,gpt}.md` | Park and continue; closing report | A blocked step must not end the run | Lines 655-679, 989-1016, 1108-1118 read |
 | `_shared/build_step_verdict.py` | Sidecar schema 3: `reason_class` joins the signed fields; the reader accepts schema 2 and 3; the ADVANCE / BLOCKED rule is unchanged; this file is the one owner of the five reason names | Keep default-deny intact; the closed field list rejects an unsigned extra field | Lines 87, 89-97, 108, 164, 223-225, 263-386 read |
@@ -199,8 +206,19 @@ operator handles that at install time).
 
 Ledger schema 2 adds to each install entry: `release_tag`, `source_commit`,
 `dist_checksums_sha256` (copied from the identity file, or the string `unknown`),
-`installed_at_utc` (ISO 8601 UTC), `installer_version`, and `router_shims` (a list of
-`{path, target}` for each shim the installer wrote).
+`installed_at_utc` (ISO 8601 UTC), and `installer_version`.
+
+Step 16 advances the ledger to schema 3. At the top level, alongside `installs`, it
+adds `router_shims` (sorted by canonical ordinal path) and `shared_runtime`.
+Each shim record is `{path,target,sha256}`: the canonical
+`<explicit-home>/.claude/lib/skill-router.ps1`, the canonical installed runtime
+router target, and the SHA-256 of the last installer-authored shim bytes. The
+single `shared_runtime:{path,sha256}` records the installer-owned
+`<install-home>/runtime/skill-router.ps1` and its last installed bytes, independent
+of any provider entry. A recorded shim path is never write authority by itself:
+each write re-derives the allowed descendant from its explicit home, rejects
+reparse paths, and checks an existing shim against its recorded prior digest.
+Schema 1 and 2 ledgers remain readable for migration; an unknown version is refused.
 
 Stop reasons (`reason_class` in the verdict sidecar, schema 3). Owner:
 `_shared/build_step_verdict.py`; every other file cites these names, never redefines them.
@@ -233,6 +251,7 @@ A sidecar with no `reason_class` (schema 2) and a non-advancing result is treate
 | Release identity contents | Tag, source commit, SHA-256 of `CHECKSUMS.txt`, file counts. No timestamp | inference, accepted by the operator 2026-12-02 | `release.ps1` must stay byte-identical across runs | none |
 | Router shim | The installer regenerates it automatically (Step 16); `-VerifyInstall` reports its target | operator, 2026-12-02 (redline D6) | The shim must not lag the installed release | none |
 | Which shims the installer regenerates | Every shim recorded in the ledger, on every install; a shim home is recorded the first time it is named with `-RouterShimHome <dir>`. Without a recorded home and without the flag, nothing is written | agent default | The shim lives in a consumer project, not a host home, so the installer must be told once where it is; never write into a tree it was not pointed at | Scan for shims: not chosen (writes outside the install target) |
+| Shim and runtime ownership | Design A: top-level `router_shims` records `{path,target,sha256}` and top-level `shared_runtime:{path,sha256}`; one provider-shared router remains while any provider or recorded shim uses it | operator, 2026-12-19 (decision 6) | The prior digest distinguishes installer-authored bytes from foreign edits; provider uninstall cannot orphan a recorded shim | none |
 | Which release carries the new pins and the guard hook | A third release, `v3.1.1`, after `v3.1.0` | agent default, accepted by the operator 2026-12-02 | The operator put stuck-lane rules before guards; `v3.1.0` must not wait for tripwire's probe and build | Put them in `v3.1.0`: one release fewer, but park-and-continue waits on tripwire |
 | Verdict sidecar change | Schema 3 with `reason_class` signed; the reader accepts 2 and 3 | operator, 2026-12-02 (redline R1) | The closed, signed field list rejects an extra field | none |
 | Who lands the Astra-only change | Lane `kit-wording` finishes it and main merges; Step 1 verifies | operator, 2026-12-02 (redline R6) | The lane already holds the work | none |
@@ -350,9 +369,15 @@ sits here, before Step 10, and other plans' references to Steps 1 to 15 stay val
 - **Type:** code
 - **Issue:** #
 - **Flags:** --reviewers deep
-- **Files:** `tools/install-skill-mesh.ps1`, `tools/gen-router-shim.ps1`, `tests/router/test_shim_parity.py`, `tests/package-integrity/test_cutover_handoff.py`, `documentation/v2-installation.md`
-- **Produces:** `-RouterShimHome <dir>` (repeatable) on the installer; a Claude-profile install writes `<dir>/.claude/lib/skill-router.ps1` through the existing generator, targeting the installed runtime router, and records `{path, target}` under `router_shims` in the ledger; every later install regenerates each recorded shim without the flag. With no recorded shim and no flag, nothing is written. Uninstall leaves a recorded shim in place and reports it.
-- **Done when:** an integration test installs through `tools/install-skill-mesh.ps1` with `-RouterShimHome` pointing at a Temp folder and finds a shim whose target is the installed runtime router; a second install without the flag rewrites the same shim; an install with neither a flag nor a recorded shim writes no file outside the install target; a shim path outside the named folder is refused; the pack is green.
+- **Files:** `tools/install-skill-mesh.ps1`, `tools/migrate-legacy-install.ps1`, `tools/inspect-host-install.ps1`, `tools/probe-codex-skills.ps1`, `tests/distributions/test_distributions.py`, `tests/distributions/test_legacy_migration.py`, `tests/distributions/legacy_install_fixtures.py`, `tests/distributions/test_host_inspect.py`, `tests/distributions/test_path_choke_point.py` if its writer inventory changes, `tests/router/test_shim_parity.py`, `documentation/v2-installation.md`, and `documentation/host-discovery.md` and `documentation/troubleshooting.md` where their ledger contract changes. Update `tests/package-integrity/test_cutover_handoff.py` and its handoff document if overwrite semantics change. Reuse Step 5's `tools/skill-mesh-router-shim.ps1` exact-byte renderer; change `tools/gen-router-shim.ps1` only if the installer integration requires it.
+- **Produces:** Repeatable `-RouterShimHome <dir>` on the installer. An install puts one provider-shared `runtime/skill-router.ps1` under the install home, records it as top-level `shared_runtime:{path,sha256}`, then creates or regenerates each explicitly named or previously recorded `<dir>/.claude/lib/skill-router.ps1` targeting that installed runtime. Top-level `router_shims` records `{path,target,sha256}` in canonical ordinal path order; `sha256` is the last installer-authored file digest. No flag and no recorded shim means no external write. Every install checks and repairs the shared runtime under owned-file identity rules before shim regeneration. An existing shim is replaceable only when its bytes match its prior recorded digest; an unowned collision or edited shim is refused without baselining it. Each write re-derives the permitted path from the explicit home and rejects reparses.
+- **Crash and rollback order:** Acquire the install-home operation lock, then external shim locks in canonical ordinal path order; resolve and validate all paths before staging. Stage the runtime and all shim bytes privately, compute postimage hashes and retain identity-checked preimages. Durably publish one cross-root journal under the install home's installer state before the first mutation; it binds canonical paths, pre/post hashes, preimage locations, intended ledger JSON/hash and stage. Atomically replace and verify the shared runtime first, commit provider files through the existing installer transaction, then replace and verify external shims. Publish and reread the final ledger only after all postimages verify; only then remove the journal and retained preimages. Before ledger publication, a failure restores changed shims and runtime from authenticated preimages in reverse order and reconciles provider files through existing recovery. Crash recovery may finish ledger publication only for an exact postimage set; if neither exact preimage nor postimage matches, it stops without baselining drift.
+- **Last-provider uninstall:** Never mutate external shims. Remove only that provider's owned files and entry; retain top-level shim records. Keep the shared runtime and ledger while any provider entry or shim record remains, including when the last provider is removed but recorded shims still need the router. That uninstall explicitly reports the retained shim paths and that the shared runtime and shims remain usable and recorded. Only when both `installs` and `router_shims` are empty may uninstall identity-check and remove the shared runtime, then delete the empty ledger. A changed runtime is refused, not silently deleted.
+- **Done when:** Add these named integration tests (the names are the Step 16 acceptance targets):
+  - `tests/distributions/test_distributions.py`: `test_router_shim_install_records_exact_bytes_and_shared_runtime` covers an explicit Temp home, Step 5 byte parity, the installed target, top-level schema 3 fields, their SHA-256 values and canonical ordinal shim ordering; `test_router_shim_reinstall_uses_record_without_flag` covers safe automatic regeneration; `test_router_shared_runtime_repairs_missing_but_refuses_changed_file` covers owned-file identity on later install; `test_router_shim_no_flag_no_record_makes_no_external_write` covers the opt-in boundary; `test_router_shared_runtime_survives_other_provider_uninstall` covers one runtime shared by providers.
+  - `tests/distributions/test_distributions.py`: `test_router_shim_refuses_foreign_or_edited_collision` covers an unowned file, edited owned bytes and wrong prior digest without baselining; `test_router_shim_refuses_outside_home_or_reparse` covers path derivation, containment and reparse refusal on every write; `test_router_shim_last_provider_uninstall_retains_usable_runtime` covers unchanged external shims, retained records and ledger, and explicit usable-runtime/shim reporting; `test_router_shared_runtime_final_cleanup_requires_empty_records_and_matching_hash` covers final deletion only with no installs or shims and refusal of a changed router.
+  - `tests/distributions/test_distributions.py`: `test_router_shim_transaction_lock_and_journal_order` covers install-home lock then ordinal external locks, validated paths, staged bytes and durable cross-root journal before mutation; `test_router_shim_transaction_commit_order_and_ledger_last` covers runtime, provider, shim and final ledger order with postimage verification and reread; `test_router_shim_transaction_reverse_rollback` covers authenticated preimages and provider recovery; `test_router_shim_transaction_crash_recovery_requires_exact_state` covers exact preimage/postimage recovery and refusal to adopt drift.
+  - `tests/distributions/test_legacy_migration.py`: `test_router_schema_three_migrates_one_and_two_without_losing_ownership` covers schema 1/2 migration and unknown-version refusal. `tests/distributions/test_host_inspect.py`: `test_router_schema_three_inspects_top_level_records` covers schema 3 reading. `tests/distributions/test_distributions.py`: extend `test_codex_probe_ledger_version_contract` to cover schema 3 and unknown-version refusal. `tests/distributions/test_path_choke_point.py`: `test_router_shim_writer_paths_use_choke_point` covers any new writer. `tests/router/test_shim_parity.py`: `test_router_installer_shim_bytes_match_renderer` covers emitted byte parity. The focused tests and per-change pack are green with saved evidence.
 - **Depends on:** 4
 
 ### Step 10: Release v3.0.5 and install it
@@ -466,7 +491,7 @@ Passing Notes `v0.2.0` (Passing Notes plan Step 41).
 | Park hides a real problem all night | Wasted run | Step 14 note; closing report; the queue and monitoring are separate plans | No |
 | "Smaller batches" could weaken review | A gate passes with fewer reviewers | Step 11 keeps reviewer count and independence; batches change concurrency only | No |
 | Unknown identity treated as a warning | An unlabelled install looks acceptable | Accepted by the operator 2026-12-02; the warning is printed on every check | No |
-| The installer writes a file outside the host home (the router shim) | A wrong path overwrites a project file | Step 16 writes only under a folder the operator named once, only the one shim file, with the deep review lane | No |
+| The installer writes a file outside the host home (the router shim) | A wrong path overwrites a project file | Step 16 re-derives and checks each explicit shim path, rejects reparses and foreign edits, journals cross-root mutations before writing, and proves rollback and recovery in named tests; deep review gates it | No |
 | Steps 8 and 9 carry issues #298 and #299 | Plan edits to them need the issue bodies edited | Neither step's block was changed at redline; `/repo-sync` runs before any build | No |
 | Guards do not exist yet | `guard_denied` has no producer | The reason class is defined now and produced when tripwire's deny guards land | No |
 | Part 3 waits on two other projects | `v3.1.1` slips with them | It is its own release; `v3.1.0` does not depend on it | No |
