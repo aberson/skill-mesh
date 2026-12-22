@@ -190,6 +190,15 @@ APPROVED_RESOLVERS = {
         "is lexically under <subdir>/_shared/ AND the RESOLVED target is under the "
         "real payload root -- so it can only ever narrow, never widen, what the "
         "adapter it wraps already contained.",
+    "Assert-LiteralRouterPath":
+        "Installer router writes: asserts the absolute target is under the named "
+        "root and rejects each existing reparse component before returning it. "
+        "The explicit and recorded shim home paths are independently re-derived "
+        "by Get-RouterShimPath; router integration tests cover collision and drift.",
+    "Get-RouterActionPath":
+        "Installer recovery: re-derives each journal action from its runtime, "
+        "provider or shim path contract and passes it through Assert-LiteralRouterPath "
+        "before returning a mutation target.",
 }
 
 # --------------------------------------------------------------------------- #
@@ -446,6 +455,17 @@ def test_every_mutating_primitive_resolves_through_the_choke_point():
         "mutating filesystem primitives that do not resolve through the path choke "
         "point (see this module's docstring; add an allowlist entry ONLY with a "
         "reason that the site cannot touch a consumer home):\n  " + "\n  ".join(bad))
+
+
+def test_router_shim_writer_paths_use_choke_point():
+    source = (REPO_ROOT / "tools/install-skill-mesh.ps1").read_text(encoding="utf-8")
+    for function in ("Assert-LiteralRouterPath", "Get-RouterShimPath",
+                     "Get-RouterActionPath", "Write-RouterBytes",
+                     "Publish-RouterJournal", "Invoke-RouterJournalRecovery"):
+        assert f"function {function}" in source
+    assert "Get-RouterActionPath $action $homeAbs" in source
+    assert "Assert-LiteralRouterPath $path $root" in source
+    assert violations_in("tools/install-skill-mesh.ps1", source) == []
 
 
 def test_the_sweep_actually_finds_the_known_sites():

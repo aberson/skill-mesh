@@ -118,7 +118,7 @@ $SCHEMA_VERSION = 1
 $CODEX_ROOT_REL = Get-SkillMeshDiscoveryRoot 'codex'
 $LEDGER_NAME = '.skill-mesh-install.json'
 $SHARED_DIR_NAME = '_shared'
-$LEDGER_VERSIONS_SUPPORTED = @(1, 2)
+$LEDGER_VERSIONS_SUPPORTED = @(1, 2, 3)
 $PROVIDER = 'codex'
 
 # -- Error helper -------------------------------------------------------------

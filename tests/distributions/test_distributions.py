@@ -349,7 +349,7 @@ def _build(out_dir, provider="both"):
 
 
 def _install(home, provider, dist_dir=None, uninstall=False, force=False,
-             force_shared=False, backup_dir=None, env=None):
+             force_shared=False, backup_dir=None, env=None, router_shim_home=None):
     args = ["-Home", str(home), "-Provider", provider]
     if dist_dir is not None:
         args += ["-DistDir", str(dist_dir)]
@@ -361,12 +361,217 @@ def _install(home, provider, dist_dir=None, uninstall=False, force=False,
         args += ["-BackupDir", str(backup_dir)]
     if uninstall:
         args.append("-Uninstall")
+    if router_shim_home is not None:
+        args += ["-RouterShimHome", str(router_shim_home)]
     if env is None:
         return _run(INSTALL_SCRIPT, args)
     return subprocess.run(
         [PWSH, "-NonInteractive", "-File", str(INSTALL_SCRIPT), *args],
         capture_output=True, text=True, env=env,
     )
+
+
+def test_router_shim_install_records_exact_bytes_and_shared_runtime(one_skill_dist, tmp_path):
+    home = tmp_path / "home"
+    project = tmp_path / "project"
+    project.mkdir()
+    result = _install(home, "claude", dist_dir=one_skill_dist,
+                      router_shim_home=project)
+    assert result.returncode == 0, result.stderr + result.stdout
+    runtime = home / "runtime" / "skill-router.ps1"
+    shim = project / ".claude" / "lib" / "skill-router.ps1"
+    ledger = _ledger(home)
+    assert ledger["ledger_version"] == 3
+    assert runtime.read_bytes() == (REPO_ROOT / "runtime" / "skill-router.ps1").read_bytes()
+    assert ledger["shared_runtime"] == {
+        "path": "runtime/skill-router.ps1",
+        "sha256": hashlib.sha256(runtime.read_bytes()).hexdigest(),
+    }
+    assert ledger["router_shims"] == [{
+        "path": str(shim),
+        "target": str(runtime),
+        "sha256": hashlib.sha256(shim.read_bytes()).hexdigest(),
+    }]
+
+
+def test_router_shim_reinstall_uses_record_without_flag(one_skill_dist, tmp_path):
+    home, project = tmp_path / "home", tmp_path / "project"
+    project.mkdir()
+    assert _install(home, "claude", one_skill_dist,
+                    router_shim_home=project).returncode == 0
+    shim = project / ".claude" / "lib" / "skill-router.ps1"
+    before = shim.read_bytes()
+    assert _install(home, "claude", one_skill_dist).returncode == 0
+    assert shim.read_bytes() == before
+    assert len(_ledger(home)["router_shims"]) == 1
+
+
+def test_router_shared_runtime_repairs_missing_but_refuses_changed_file(one_skill_dist, tmp_path):
+    home = tmp_path / "home"
+    assert _install(home, "claude", one_skill_dist).returncode == 0
+    runtime = home / "runtime" / "skill-router.ps1"
+    expected = runtime.read_bytes()
+    runtime.unlink()
+    assert _install(home, "claude", one_skill_dist).returncode == 0
+    assert runtime.read_bytes() == expected
+    runtime.write_bytes(b"foreign")
+    result = _install(home, "claude", one_skill_dist)
+    assert result.returncode != 0
+    assert runtime.read_bytes() == b"foreign"
+
+
+def test_router_shim_no_flag_no_record_makes_no_external_write(one_skill_dist, tmp_path):
+    home, project = tmp_path / "home", tmp_path / "project"
+    project.mkdir()
+    assert _install(home, "claude", one_skill_dist).returncode == 0
+    assert not (project / ".claude").exists()
+    assert _ledger(home)["router_shims"] == []
+
+
+def test_router_shared_runtime_survives_other_provider_uninstall(one_skill_dist, tmp_path):
+    home = tmp_path / "home"
+    assert _install(home, "claude", one_skill_dist).returncode == 0
+    assert _install(home, "gpt", one_skill_dist).returncode == 0
+    runtime = home / "runtime" / "skill-router.ps1"
+    before = runtime.read_bytes()
+    assert _install(home, "claude", uninstall=True).returncode == 0
+    assert runtime.read_bytes() == before
+    assert _ledger(home)["shared_runtime"]["sha256"] == hashlib.sha256(before).hexdigest()
+
+
+def test_router_shim_refuses_foreign_or_edited_collision(one_skill_dist, tmp_path):
+    home, project = tmp_path / "home", tmp_path / "project"
+    shim = project / ".claude" / "lib" / "skill-router.ps1"
+    shim.parent.mkdir(parents=True)
+    shim.write_bytes(b"foreign")
+    result = _install(home, "claude", one_skill_dist, router_shim_home=project)
+    assert result.returncode != 0
+    assert shim.read_bytes() == b"foreign"
+    assert not (home / ".skill-mesh-install.json").exists()
+    shim.unlink()
+    assert _install(home, "claude", one_skill_dist,
+                    router_shim_home=project).returncode == 0
+    shim.write_bytes(b"edited")
+    result = _install(home, "claude", one_skill_dist)
+    assert result.returncode != 0
+    assert shim.read_bytes() == b"edited"
+
+
+def test_router_shim_refuses_outside_home_or_reparse(one_skill_dist, tmp_path):
+    home, project = tmp_path / "home", tmp_path / "project"
+    project.mkdir()
+    result = _install(home, "claude", one_skill_dist,
+                      router_shim_home=project / "missing")
+    assert result.returncode != 0
+    assert not (home / ".skill-mesh-install.json").exists()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    link = project / "link"
+    try:
+        link.symlink_to(outside, target_is_directory=True)
+    except OSError:
+        pytest.skip("directory symlinks require privilege on this host")
+    result = _install(home, "claude", one_skill_dist, router_shim_home=link)
+    assert result.returncode != 0
+    assert not (outside / ".claude").exists()
+
+
+def test_router_shim_last_provider_uninstall_retains_usable_runtime(one_skill_dist, tmp_path):
+    home, project = tmp_path / "home", tmp_path / "project"
+    project.mkdir()
+    assert _install(home, "claude", one_skill_dist,
+                    router_shim_home=project).returncode == 0
+    shim = project / ".claude" / "lib" / "skill-router.ps1"
+    before = shim.read_bytes()
+    result = _install(home, "claude", uninstall=True)
+    assert result.returncode == 0, result.stderr
+    assert "remain usable" in result.stdout
+    assert shim.read_bytes() == before
+    assert (home / "runtime" / "skill-router.ps1").is_file()
+    assert _ledger(home)["router_shims"]
+
+
+def test_router_shared_runtime_final_cleanup_requires_empty_records_and_matching_hash(
+        one_skill_dist, tmp_path):
+    home = tmp_path / "home"
+    assert _install(home, "claude", one_skill_dist).returncode == 0
+    runtime = home / "runtime" / "skill-router.ps1"
+    runtime.write_bytes(b"changed")
+    result = _install(home, "claude", uninstall=True)
+    assert result.returncode != 0
+    assert _ledger(home)["installs"]["claude"]["owned_files"]
+    assert runtime.read_bytes() == b"changed"
+    runtime.write_bytes((REPO_ROOT / "runtime" / "skill-router.ps1").read_bytes())
+    assert _install(home, "claude", uninstall=True).returncode == 0
+    assert not runtime.exists()
+    assert not (home / ".skill-mesh-install.json").exists()
+
+
+def test_router_shim_transaction_lock_and_journal_order(one_skill_dist, tmp_path):
+    home, project = tmp_path / "home", tmp_path / "project"
+    project.mkdir()
+    env = os.environ.copy()
+    env["SKILL_MESH_TX_CRASH_AT"] = "0:after-begin"
+    result = _install(home, "claude", one_skill_dist,
+                      router_shim_home=project, env=env)
+    assert result.returncode == 9, result.stderr
+    journal = json.loads((home / ".skill-mesh-router-state" / "journal.json").read_text())
+    kinds = [a["kind"] for a in journal["actions"]]
+    assert kinds[0] == "runtime"
+    assert "provider" in kinds[1:-1]
+    assert kinds[-1] == "shim"
+    assert all(a["pre_hash"] is None or a["preimage"] for a in journal["actions"])
+    assert all(a["postimage"] for a in journal["actions"] if a["kind"] != "provider")
+    assert journal["intended_ledger_sha256"] == hashlib.sha256(
+        journal["intended_ledger_json"].encode("utf-8")).hexdigest()
+
+
+def test_router_shim_transaction_commit_order_and_ledger_last(one_skill_dist, tmp_path):
+    home, project = tmp_path / "home", tmp_path / "project"
+    project.mkdir()
+    env = os.environ.copy()
+    env["SKILL_MESH_ROUTER_TEST_CRASH_AFTER_SHIMS"] = "1"
+    result = _install(home, "claude", one_skill_dist,
+                      router_shim_home=project, env=env)
+    assert result.returncode == 9, result.stderr
+    assert (home / "runtime" / "skill-router.ps1").is_file()
+    assert (project / ".claude" / "lib" / "skill-router.ps1").is_file()
+    assert not (home / ".skill-mesh-install.json").exists()
+    assert (home / ".skill-mesh-router-state" / "journal.json").is_file()
+    assert _install(home, "claude", one_skill_dist).returncode == 0
+    assert _ledger(home)["router_shims"]
+    assert not (home / ".skill-mesh-router-state").exists()
+
+
+def test_router_shim_transaction_reverse_rollback(one_skill_dist, tmp_path):
+    home, project = tmp_path / "home", tmp_path / "project"
+    project.mkdir()
+    env = os.environ.copy()
+    env["SKILL_MESH_ROUTER_TEST_FAIL_AFTER_SHIMS"] = "1"
+    result = _install(home, "claude", one_skill_dist,
+                      router_shim_home=project, env=env)
+    assert result.returncode != 0
+    assert not (project / ".claude" / "lib" / "skill-router.ps1").exists()
+    assert not (home / "runtime" / "skill-router.ps1").exists()
+    assert not (home / ".skill-mesh-install.json").exists()
+    assert not (home / ".skill-mesh-router-state").exists()
+
+
+def test_router_shim_transaction_crash_recovery_requires_exact_state(one_skill_dist, tmp_path):
+    home, project = tmp_path / "home", tmp_path / "project"
+    project.mkdir()
+    env = os.environ.copy()
+    env["SKILL_MESH_TX_CRASH_AT"] = "0:after-begin"
+    assert _install(home, "claude", one_skill_dist,
+                    router_shim_home=project, env=env).returncode == 9
+    runtime = home / "runtime" / "skill-router.ps1"
+    assert runtime.is_file()
+    runtime.write_bytes(b"drift")
+    result = _install(home, "claude", one_skill_dist,
+                      router_shim_home=project)
+    assert result.returncode != 0
+    assert runtime.read_bytes() == b"drift"
+    assert (home / ".skill-mesh-router-state" / "journal.json").is_file()
 
 
 def _write_manifest(path, skills, required=("claude",)):
@@ -1714,7 +1919,7 @@ def test_install_places_profile_and_resolves_adapter(request, tmp_path, provider
     assert set(entry["owned_file_hashes"]) == set(entry["owned_files"])
     assert all(re.fullmatch(r"[0-9a-f]{64}", h)
                for h in entry["owned_file_hashes"].values())
-    assert led["ledger_version"] == 2
+    assert led["ledger_version"] == 3
     assert entry["release_tag"] == "unknown"
     assert entry["source_commit"] == "unknown"
     assert entry["dist_checksums_sha256"] == "unknown"
@@ -1932,7 +2137,7 @@ def test_schema_1_install_uninstall_reinstall_keeps_owned_files(one_skill_dist, 
     upgraded = _install(home, "claude", dist_dir=one_skill_dist)
     assert upgraded.returncode == 0, upgraded.stderr
     ledger = _ledger(home)
-    assert ledger["ledger_version"] == 2
+    assert ledger["ledger_version"] == 3
     assert ledger["installs"]["claude"]["release_tag"] == "unknown"
     assert ledger["installs"]["claude"]["source_commit"] == "unknown"
     assert ledger["installs"]["claude"]["dist_checksums_sha256"] == "unknown"
@@ -1947,7 +2152,7 @@ def test_schema_1_install_uninstall_reinstall_keeps_owned_files(one_skill_dist, 
     assert all((home / rel).is_file() for rel in reinstalled["owned_files"])
 
 
-@pytest.mark.parametrize("version, accepted", [(1, True), (2, True), (99, False)])
+@pytest.mark.parametrize("version, accepted", [(1, True), (2, True), (3, True), (99, False)])
 def test_installer_ledger_reader_accepts_1_and_2_only(version, accepted,
                                                       one_skill_dist, tmp_path):
     home = tmp_path / "home"
@@ -1962,7 +2167,8 @@ def test_installer_ledger_reader_accepts_1_and_2_only(version, accepted,
         path.exists() for path in owned)
 
 
-@pytest.mark.parametrize("version, expected_state", [(1, "valid"), (2, "valid"), (99, "corrupt")])
+@pytest.mark.parametrize("version, expected_state", [(1, "valid"), (2, "valid"),
+                                                    (3, "valid"), (99, "corrupt")])
 def test_codex_probe_ledger_version_contract(version, expected_state, tmp_path):
     home = tmp_path / "home"
     home.mkdir()
@@ -2897,6 +3103,8 @@ def test_partial_copy_recovery_ledger_lists_only_existing_files(one_skill_dist, 
     lockpath = home / DISCOVERY_SUBDIR["claude"] / "build-phase" / "core.md"
     installed_bytes = lockpath.read_bytes()
     installed_hash = _ledger(home)["installs"]["claude"]["owned_file_hashes"][rel]
+    prior_entry = _ledger(home)["installs"]["claude"]
+    prior_ledger = (home / ".skill-mesh-install.json").read_bytes()
 
     upgraded = tmp_path / "upgraded-dist"
     shutil.copytree(one_skill_dist, upgraded)
@@ -2919,17 +3127,15 @@ def test_partial_copy_recovery_ledger_lists_only_existing_files(one_skill_dist, 
     ghosts = [o for o in owned
               if not (home / Path(o.replace("/", "\\"))).exists()]
     assert not ghosts, f"recovery ledger lists non-existent (ghost) files: {ghosts}"
-    for field in ("release_tag", "source_commit", "dist_checksums_sha256",
-                  "installed_at_utc", "installer_version"):
-        assert entry[field] == "unknown", field
+    assert entry == prior_entry
+    assert (home / ".skill-mesh-install.json").read_bytes() == prior_ledger
     # The file the copy could not replace keeps its old bytes and its OLD authority.
     assert lockpath.read_bytes() == installed_bytes
     assert rel in owned and entry["owned_file_hashes"][rel] == installed_hash
 
 
 def test_final_ledger_failure_keeps_write_ahead_authority_and_plain_retry_converges(tmp_path):
-    """No payload result is orphaned when both normal/recovery ledger publication
-    fail after commit: the pre-published write-ahead map authorizes a plain retry.
+    """A failed final publication restores the exact preimage and a plain retry works.
 
     This exercises a changed file *and* a stale deletion. The test-only seam fails
     every normal-ledger publication for the interrupted run, not just the first one.
@@ -2967,25 +3173,15 @@ def test_final_ledger_failure_keeps_write_ahead_authority_and_plain_retry_conver
     failed_env["SKILL_MESH_INSTALL_TEST_FAIL_LEDGER_PUBLISH"] = "always"
     failed = _install(home, "claude", dist_dir=changed_stage, env=failed_env)
     assert failed.returncode != 0
-    assert target.read_bytes() == changed_core.read_bytes() != old_target
-    assert not stale.exists(), "the stale delete should have occurred before final publication"
+    assert target.read_bytes() == old_target
+    assert stale.exists(), "failed publication must restore the stale preimage"
     assert ledger_path.read_bytes() == prior_ledger, "failed publication changed normal authority"
 
     write_ahead_path = home / ".skill-mesh-install.write-ahead.json"
-    write_ahead = json.loads(write_ahead_path.read_text(encoding="utf-8"))
-    transitions = {row["rel_path"]: row for row in write_ahead["actions"]}
+    assert not write_ahead_path.exists()
+    assert not (home / ".skill-mesh-router-state").exists()
     target_rel = target.relative_to(home).as_posix()
     stale_rel = stale.relative_to(home).as_posix()
-    assert transitions[target_rel]["post_hash"] == hashlib.sha256(target.read_bytes()).hexdigest()
-    assert transitions[stale_rel]["post_hash"] is None
-    assert len(transitions) == len(write_ahead["actions"]), "transition paths must be bijective"
-
-    recovered_only = _install(home, "claude", dist_dir=tmp_path / "missing-dist")
-    assert recovered_only.returncode != 0
-    recovered_entry = _ledger(home)["installs"]["claude"]
-    for field in ("release_tag", "source_commit", "dist_checksums_sha256",
-                  "installed_at_utc", "installer_version"):
-        assert recovered_entry[field] == "unknown", field
 
     retry = _install(home, "claude", dist_dir=changed_stage)
     assert retry.returncode == 0, f"plain recovery retry failed:\n{retry.stdout}\n{retry.stderr}"
@@ -2999,9 +3195,7 @@ def test_final_ledger_failure_keeps_write_ahead_authority_and_plain_retry_conver
 
 
 def test_write_ahead_recovery_does_not_baseline_an_unreplaced_force_preimage(tmp_path):
-    """A write-ahead record distinguishes a backed foreign preimage from prior owned
-    authority. It may retain that preimage after an early interruption, but never
-    records it as installed ownership."""
+    """Failed forced adoption restores the foreign preimage without owning it."""
     dist = _build_from_manifest(
         tmp_path / "dist",
         _write_manifest(tmp_path / "manifest.json", [_real_skill_entry("build-phase")]),
@@ -3019,11 +3213,16 @@ def test_write_ahead_recovery_does_not_baseline_an_unreplaced_force_preimage(tmp
     failed = _install(home, "claude", dist_dir=dist, force=True,
                       backup_dir=backup, env=failed_env)
     assert failed.returncode != 0
-    assert target.read_bytes() != foreign
-    assert (home / ".skill-mesh-install.write-ahead.json").exists()
+    assert target.read_bytes() == foreign
+    assert not (home / ".skill-mesh-install.write-ahead.json").exists()
+    assert not (home / ".skill-mesh-install.json").exists()
 
     retry = _install(home, "claude", dist_dir=dist)
-    assert retry.returncode == 0, f"plain forced-recovery retry failed:\n{retry.stdout}\n{retry.stderr}"
+    assert retry.returncode != 0, "foreign preimage was silently adopted"
+    assert target.read_bytes() == foreign
+    retry = _install(home, "claude", dist_dir=dist, force=True,
+                     backup_dir=backup)
+    assert retry.returncode == 0, f"explicit forced retry failed:\n{retry.stdout}\n{retry.stderr}"
     entry = _ledger(home)["installs"]["claude"]
     target_rel = target.relative_to(home).as_posix()
     assert entry["owned_file_hashes"][target_rel] == hashlib.sha256(target.read_bytes()).hexdigest()
@@ -3332,12 +3531,13 @@ def test_uninstall_partial_removal_reconciles_ledger(ledger_version, one_skill_d
     r = _install(home, "claude", dist_dir=one_skill_dist)
     assert r.returncode == 0, r.stderr
     ledger_path = home / ".skill-mesh-install.json"
-    if ledger_version == 1:
+    if ledger_version in (1, 2):
         legacy = _ledger(home)
-        legacy["ledger_version"] = 1
-        for field in ("release_tag", "source_commit", "dist_checksums_sha256",
-                      "installed_at_utc", "installer_version"):
-            legacy["installs"]["claude"].pop(field)
+        legacy["ledger_version"] = ledger_version
+        if ledger_version == 1:
+            for field in ("release_tag", "source_commit", "dist_checksums_sha256",
+                          "installed_at_utc", "installer_version"):
+                legacy["installs"]["claude"].pop(field)
         ledger_path.write_text(json.dumps(legacy), encoding="utf-8")
     lockpath = home / DISCOVERY_SUBDIR["claude"] / "build-phase" / "core.md"
 
@@ -4602,15 +4802,16 @@ def test_retired_json_package_write_ahead_recovery_handles_changed_json_and_drop
     target = _retired_target(home)
     stale = _retired_target(home, dropped_rel)
     assert stale.exists()
+    old_json = target.read_bytes()
 
     env = os.environ.copy()
     env["SKILL_MESH_INSTALL_TEST_FAIL_LEDGER_PUBLISH"] = "always"
     failed = _install(home, "claude", dist_dir=changed, env=env)
     assert failed.returncode != 0
-    assert target.read_bytes() == source_json.read_bytes()
-    assert not stale.exists()
+    assert target.read_bytes() == old_json
+    assert stale.exists()
     write_ahead = home / ".skill-mesh-install.write-ahead.json"
-    assert write_ahead.exists()
+    assert not write_ahead.exists()
 
     retry = _install(home, "claude", dist_dir=changed)
     assert retry.returncode == 0, f"{retry.stdout}\n{retry.stderr}"
@@ -4634,6 +4835,7 @@ def test_retired_json_package_partial_copy_recovery_keeps_prior_json_authority(
 
     target_readme = _retired_target(home, "fixtures/README.md")
     target_json = _retired_target(home)
+    readme_old = target_readme.read_bytes()
     json_old_hash = hashlib.sha256(target_json.read_bytes()).hexdigest()
     readme_new_hash = hashlib.sha256(source_readme.read_bytes()).hexdigest()
     json_rel = _disco_rel("claude", RETIRED_JSON_PACKAGE, "package.json")
@@ -4650,8 +4852,8 @@ def test_retired_json_package_partial_copy_recovery_keeps_prior_json_authority(
         pytest.skip("deny-delete handle did not interrupt markerless JSON replacement")
 
     entry = _ledger(home)["installs"]["claude"]
-    assert target_readme.read_bytes() == source_readme.read_bytes()
-    assert entry["owned_file_hashes"][readme_rel] == readme_new_hash
+    assert target_readme.read_bytes() == readme_old
+    assert entry["owned_file_hashes"][readme_rel] == hashlib.sha256(readme_old).hexdigest()
     assert entry["owned_file_hashes"][json_rel] == json_old_hash
     assert hashlib.sha256(target_json.read_bytes()).hexdigest() == json_old_hash
 

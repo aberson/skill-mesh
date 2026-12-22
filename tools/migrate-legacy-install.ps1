@@ -181,7 +181,7 @@ $RETIRED_ROOT_REL = Get-SkillMeshRetiredCopilotRoot
 
 $LEDGER_NAME = '.skill-mesh-install.json'
 $LEDGER_VERSION = 1
-$LEDGER_VERSIONS_SUPPORTED = @(1, 2)
+$LEDGER_VERSIONS_SUPPORTED = @(1, 2, 3)
 
 # The shared support payload the builder emits at each PROFILE ROOT, as a sibling of
 # the per-skill directories (tools/build-distributions.ps1 $SHARED_DEST). One
@@ -1258,13 +1258,13 @@ function Get-PriorLedgerForRewrite([string]$ledgerAbs) {
         $version -is [int64] -or $version -is [uint64])
     if ($null -ne $versionProperty -and
         (-not $isInteger -or
-         -not (@('1', '2') -contains [string]$version))) {
+         -not (@('1', '2', '3') -contains [string]$version))) {
         Exit-Blocked 'LEDGER_SCHEMA_UNSUPPORTED' `
             "the existing install ledger has unsupported ledger_version '$version'; nothing was written."
     }
     if (-not ($installs -is [System.Management.Automation.PSCustomObject]) -or
         $null -eq $versionProperty -or
-        -not (@('1', '2') -contains [string]$version)) { return $null }
+        -not (@('1', '2', '3') -contains [string]$version)) { return $null }
     return $parsed
 }
 
@@ -1384,7 +1384,7 @@ function New-LedgerJson($installs, $providerRoots, $createdDirs, $priorCreatedDi
         $priorVersion = if ($null -ne $priorLedger) {
             [int](Get-SkillMeshTxField $priorLedger 'ledger_version')
         } else { $LEDGER_VERSION }
-        if ($priorVersion -eq 2) {
+        if ($priorVersion -in @(2, 3)) {
             # Migration replaces the ownership map with the bytes in this plan. It
             # is not the prior release install, and deterministic plans cannot mint
             # a truthful wall-clock install time. Preserve schema 2, not stale
@@ -1404,6 +1404,12 @@ function New-LedgerJson($installs, $providerRoots, $createdDirs, $priorCreatedDi
         tool           = 'skill-mesh'
         ledger_version = $ledgerVersion
         installs       = $installsObj
+    }
+    if ($ledgerVersion -eq 3) {
+        $ledger | Add-Member -NotePropertyName router_shims `
+            -NotePropertyValue @(Get-SkillMeshTxField $priorLedger 'router_shims' @())
+        $ledger | Add-Member -NotePropertyName shared_runtime `
+            -NotePropertyValue (Get-SkillMeshTxField $priorLedger 'shared_runtime')
     }
     return ($ledger | ConvertTo-Json -Depth 8)
 }
@@ -2748,7 +2754,11 @@ function Assert-RecoveryLedgerContract($plan, $ledgerAction,
         throw "plan ledger_json is not an object."
     }
     $topFields = @($ledger.PSObject.Properties | ForEach-Object { $_.Name })
-    if (($topFields -join "`n") -cne (@('tool', 'ledger_version', 'installs') -join "`n") -or
+    $expectedTopFields = @('tool', 'ledger_version', 'installs')
+    if ([string](Get-SkillMeshTxField $ledger 'ledger_version') -ceq '3') {
+        $expectedTopFields += @('router_shims', 'shared_runtime')
+    }
+    if (($topFields -join "`n") -cne ($expectedTopFields -join "`n") -or
         [string](Get-SkillMeshTxField $ledger 'tool') -cne 'skill-mesh') {
         throw "plan ledger_json has an invalid top-level contract."
     }
@@ -2865,7 +2875,7 @@ function Assert-RecoveryLedgerContract($plan, $ledgerAction,
         $expectedEntryFields = @('provider', 'discovery_subdir', 'owned_files')
         if ($hashMode) { $expectedEntryFields += 'owned_file_hashes' }
         $expectedEntryFields += 'created_dirs'
-        if ([int]$ledgerVersion -eq 2) {
+        if ([int]$ledgerVersion -in @(2, 3)) {
             $expectedEntryFields += @('release_tag', 'source_commit',
                 'dist_checksums_sha256', 'installed_at_utc', 'installer_version')
         }
@@ -2875,7 +2885,7 @@ function Assert-RecoveryLedgerContract($plan, $ledgerAction,
                 [string]$DISCOVERY_SUBDIR[$provider]) {
             throw "plan ledger_json provider '$provider' metadata is invalid."
         }
-        if ([int]$ledgerVersion -eq 2) {
+        if ([int]$ledgerVersion -in @(2, 3)) {
             foreach ($field in @('release_tag', 'source_commit', 'dist_checksums_sha256',
                                  'installed_at_utc', 'installer_version')) {
                 if ([string](Get-SkillMeshTxField $entry $field) -cne 'unknown') {

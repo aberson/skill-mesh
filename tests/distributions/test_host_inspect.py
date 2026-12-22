@@ -1130,6 +1130,30 @@ def test_verify_install_intact_schema_2_reports_identity_and_router_target(tmp_p
     }]
 
 
+def test_router_schema_three_inspects_top_level_records(installer_roundtrip_dist, tmp_path):
+    home, project = tmp_path / "home", tmp_path / "project"
+    project.mkdir()
+    install = subprocess.run(
+        [PWSH, "-NonInteractive", "-File", str(INSTALL_SCRIPT),
+         "-Provider", "claude", "-Home", str(home), "-DistDir",
+         str(installer_roundtrip_dist), "-RouterShimHome", str(project)],
+        capture_output=True, text=True,
+    )
+    assert install.returncode == 0, install.stderr + install.stdout
+    ledger_path = home / ".skill-mesh-install.json"
+    ledger = json.loads(ledger_path.read_text(encoding="utf-8"))
+    assert ledger["ledger_version"] == 3
+    assert ledger["shared_runtime"]["sha256"]
+    assert ledger["router_shims"][0]["sha256"]
+    result = _run_verify([home], allowed_shim_homes=[project])
+    assert result.returncode == 0, result.stderr + result.stdout
+    assert json.loads(result.stdout)["homes"][0]["router_shims"][0]["ok"]
+    ledger["router_shims"][0]["sha256"] = "0" * 64
+    ledger_path.write_text(json.dumps(ledger), encoding="utf-8")
+    result = _run_verify([home], allowed_shim_homes=[project])
+    assert result.returncode == 1, result.stderr + result.stdout
+
+
 @pytest.mark.parametrize("damage", ["changed", "missing"])
 def test_verify_install_owned_file_damage_fails(damage, tmp_path):
     home = _verification_home(tmp_path / "home")

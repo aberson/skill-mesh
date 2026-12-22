@@ -1690,6 +1690,41 @@ def test_migration_rewrites_the_ledger_schema_it_read(version, mini_dist, tmp_pa
     assert ledger_path.read_bytes() == prior_ledger
 
 
+@pytest.mark.parametrize("version", [1, 2, 3])
+def test_router_schema_three_migrates_one_and_two_without_losing_ownership(
+        version, mini_dist, tmp_path):
+    home = fx.migration_home(tmp_path / "h")
+    ledger = json.loads(fx.ledger(["claude"], min(version, 2)))
+    ledger["ledger_version"] = version
+    if version == 3:
+        runtime = Path(home) / "runtime" / "skill-router.ps1"
+        runtime.parent.mkdir(exist_ok=True)
+        runtime.write_bytes(b"runtime fixture")
+        shim = Path(home) / ".claude" / "lib" / "skill-router.ps1"
+        shim.parent.mkdir(parents=True, exist_ok=True)
+        shim.write_bytes(b"shim fixture")
+        ledger["shared_runtime"] = {
+            "path": "runtime/skill-router.ps1",
+            "sha256": hashlib.sha256(runtime.read_bytes()).hexdigest(),
+        }
+        ledger["router_shims"] = [{
+            "path": str(shim), "target": str(runtime),
+            "sha256": hashlib.sha256(shim.read_bytes()).hexdigest(),
+        }]
+    ledger_path = Path(home) / LEDGER_NAME
+    ledger_path.write_text(json.dumps(ledger), encoding="utf-8")
+    backup = tmp_path / "b"
+    result = _apply(home, backup, mini_dist)
+    assert result.returncode == 0, result.stderr + result.stdout
+    after = json.loads(ledger_path.read_text(encoding="utf-8"))
+    assert after["ledger_version"] == version
+    assert all(entry["owned_files"] for entry in after["installs"].values()
+               if entry["provider"] == "claude")
+    if version == 3:
+        assert after["shared_runtime"] == ledger["shared_runtime"]
+        assert after["router_shims"] == ledger["router_shims"]
+
+
 @pytest.mark.parametrize("version", [99, 2147483648, "1", None])
 def test_migration_does_not_trust_unknown_ledger_schema(version, mini_dist, tmp_path):
     home = fx.migration_home(tmp_path / "h")

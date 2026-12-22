@@ -21,6 +21,8 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 ROUTER_PATH = REPO_ROOT / "runtime" / "skill-router.ps1"
 GENERATOR_PATH = REPO_ROOT / "tools" / "gen-router-shim.ps1"
 RENDERER_PATH = REPO_ROOT / "tools" / "skill-mesh-router-shim.ps1"
+INSTALLER_PATH = REPO_ROOT / "tools" / "install-skill-mesh.ps1"
+BUILD_PATH = REPO_ROOT / "tools" / "build-distributions.ps1"
 
 HOST_MARKERS = [
     "CLAUDECODE",
@@ -135,6 +137,23 @@ def test_generator_and_renderer_are_byte_identical(tmp_path):
     assert gen.returncode == 0, gen.stderr + gen.stdout
     shim = tmp_path / ".claude" / "lib" / "skill-router.ps1"
     assert shim.read_bytes() == _render_bytes(ROUTER_PATH)
+
+
+def test_router_installer_shim_bytes_match_renderer(tmp_path):
+    dist = tmp_path / "dist"
+    build = _run_file(BUILD_PATH, ["-OutputDir", str(dist), "-Provider", "claude"],
+                      os.environ.copy())
+    assert build.returncode == 0, build.stderr + build.stdout
+    home, project = tmp_path / "home", tmp_path / "project"
+    project.mkdir()
+    installed = _run_file(
+        INSTALLER_PATH,
+        ["-Provider", "claude", "-Home", str(home), "-DistDir", str(dist),
+         "-RouterShimHome", str(project)], os.environ.copy())
+    assert installed.returncode == 0, installed.stderr + installed.stdout
+    target = home / "runtime" / "skill-router.ps1"
+    shim = project / ".claude" / "lib" / "skill-router.ps1"
+    assert shim.read_bytes() == _render_bytes(target)
 
 
 def test_shim_generates_at_legacy_path(tmp_path):

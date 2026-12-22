@@ -35,11 +35,34 @@ in the selected provider's entry in `<home>\.skill-mesh-install.json`, together
 with the UTC install time and installer contract version. The installer trusts
 that identity only after the checksum-file hash matches the sidecar and every file
 under `dist/` matches the checksum manifest; stale or incomplete metadata records
-`unknown` and does not label rebuilt bytes as a release. Ledger schema 2 carries
-those fields. Current tools continue to read schema 1; the installer upgrades it
+`unknown` and does not label rebuilt bytes as a release. Ledger schemas 2 and 3 carry
+those fields. Current tools continue to read schemas 1 and 2; the installer upgrades them to 3
 only when an install actually runs, recording `unknown` for identity fields the
 older ledger could not know. A developer-built `dist/` with no identity file is
 valid and likewise records `unknown` rather than claiming a release.
+
+Every install copies one provider-shared `runtime/skill-router.ps1` into the
+install home and records its SHA-256 in the ledger's top-level `shared_runtime`.
+To create a compatibility shim for a consumer project, name an existing absolute
+project directory explicitly:
+
+```powershell
+powershell -NoProfile -File tools/install-skill-mesh.ps1 -Provider claude -Home C:\path\to\consumer-home -DistDir .\dist -RouterShimHome C:\path\to\project
+```
+
+The installer writes that project's `.claude/lib/skill-router.ps1` from the
+shared renderer and records its path, installed-runtime target and SHA-256 in
+top-level `router_shims`. A later install regenerates every recorded shim without
+repeating the flag. With neither the flag nor a recorded shim, it writes nothing
+outside the install home. A foreign or edited shim is refused; `-Force` does not
+authorize replacing it. The installer checks reparse paths, keeps authenticated
+preimages in a durable install-home journal until the final ledger is verified,
+and recovers an interrupted operation on the next install or uninstall.
+
+Uninstall never changes an external shim. When the last provider is removed but
+shim records remain, it retains the shared runtime and ledger, and prints the
+recorded shim paths. The runtime is deleted only when no provider or shim record
+remains and its current bytes match the ledger.
 
 For Codex use `-Provider codex`; first resolve its effective home with the
 read-only [probe](../tools/probe-codex-skills.ps1) and

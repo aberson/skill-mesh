@@ -158,14 +158,18 @@ registries"). Concretely:
   `<Home>/.agents/skills/<skill>/…`), with the shared support payload landing inside
   those same roots as a sibling of the skill dirs
   (`<Home>/.claude/skills/_shared/<asset>`, and so on for the other two), and never
-  writes a `CLAUDE.md` or an `AGENTS.md` — the only file it writes outside a discovery
-  root is its own ownership ledger, `<Home>/.skill-mesh-install.json`. Instruction
+  writes a `CLAUDE.md` or an `AGENTS.md`. It also installs one shared
+  `<Home>/runtime/skill-router.ps1` and its ownership ledger,
+  `<Home>/.skill-mesh-install.json`. With explicit `-RouterShimHome`, it creates
+  a recorded compatibility shim in that named project's `.claude/lib/` directory.
+  Instruction
   files and skill implementations are produced and located by different mechanisms.
-- That ledger's schema 2 provider entries bind the owned tree to the verified release label,
+- That ledger's schema 2 and 3 provider entries bind the owned tree to the verified release label,
   source commit and distribution-checksum hash from `RELEASE-IDENTITY.json`, and
   record the UTC install time and installer version. Schema 1 remains readable for
   upgrades and uninstall; an actual install is the only operation that promotes it
-  to schema 2. The literal value `unknown` is an explicit absence of release
+  to schema 3. Schema 3 also records top-level `shared_runtime` and `router_shims`
+  paths and last installer-authored SHA-256 digests. The literal value `unknown` is an explicit absence of release
   identity, not evidence that a tag was discovered by some other mechanism.
 - A host that runtime-injects a `CLAUDE.md` (for example a Copilot CLI that exposes
   a host-side skill registry from it) is exhibiting *host integration*, not native

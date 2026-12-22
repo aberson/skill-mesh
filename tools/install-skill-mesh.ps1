@@ -168,6 +168,8 @@ param(
 
     [string]$DistDir = '',
 
+    [string]$RouterShimHome = '',
+
     [switch]$Force,
 
     [switch]$ForceShared,
@@ -231,6 +233,8 @@ $PATH_GUARD = Join-Path $REPO_ROOT 'runtime\path-guard.ps1'
 $PROVENANCE = Join-Path $TOOLS_DIR 'skill-mesh-provenance.ps1'
 $TRANSACTION = Join-Path $TOOLS_DIR 'skill-mesh-transaction.ps1'
 $DISCOVERY = Join-Path $TOOLS_DIR 'skill-mesh-discovery.ps1'
+$ROUTER_SHIM_RENDERER = Join-Path $TOOLS_DIR 'skill-mesh-router-shim.ps1'
+. $ROUTER_SHIM_RENDERER
 
 # Reuse the Step-34 path guard (traversal/junction/symlink rejection). Dot-source
 # with no -Path so only its functions load (Resolve-SafePath in this scope).
@@ -633,13 +637,15 @@ function Get-LedgerPath([string]$homeAbs) {
 function New-EmptyLedger {
     return [PSCustomObject]@{
         tool           = 'skill-mesh'
-        ledger_version = 2
+        ledger_version = 3
         installs       = [PSCustomObject]@{}
+        router_shims   = @()
+        shared_runtime = $null
     }
 }
 
-$LEDGER_VERSION = 2
-$LEDGER_VERSIONS_SUPPORTED = @(1, 2)
+$LEDGER_VERSION = 3
+$LEDGER_VERSIONS_SUPPORTED = @(1, 2, 3)
 $INSTALLER_VERSION = '2'
 
 # Read-Ledger sets this to 'absent' (no ledger file -> never installed), 'corrupt'
@@ -692,7 +698,7 @@ function Read-Ledger([string]$homeAbs) {
         -not (@($LEDGER_VERSIONS_SUPPORTED | ForEach-Object { [string]$_ }) -contains [string]$ver)) {
         [Console]::Error.WriteLine(
             "install-skill-mesh: WARNING -- ledger at $path has ledger_version '$ver' " +
-            "(expected 1 or 2); refusing to trust an unknown schema (treating as CORRUPT).")
+            "(expected 1, 2 or 3); refusing to trust an unknown schema (treating as CORRUPT).")
         $script:LedgerStatus = 'corrupt'
         return (New-EmptyLedger)
     }
@@ -890,6 +896,12 @@ function Convert-LedgerToCurrentSchema($ledger) {
         }
     }
     $ledger.ledger_version = $LEDGER_VERSION
+    if ($null -eq $ledger.PSObject.Properties['router_shims']) {
+        $ledger | Add-Member -NotePropertyName router_shims -NotePropertyValue @()
+    }
+    if ($null -eq $ledger.PSObject.Properties['shared_runtime']) {
+        $ledger | Add-Member -NotePropertyName shared_runtime -NotePropertyValue $null
+    }
     return $ledger
 }
 
@@ -1590,6 +1602,466 @@ function Invoke-MarkerFallbackUninstall([string]$homeAbs) {
            "old-shape and no trusted owned_file_hashes authority remains. Nothing was deleted.")
 }
 
+function Assert-LiteralRouterPath([string]$path, [string]$root) {
+    $full = [System.IO.Path]::GetFullPath($path)
+    $fullRoot = [System.IO.Path]::GetFullPath($root).TrimEnd('\', '/')
+    if (-not $full.StartsWith($fullRoot + '\', [System.StringComparison]::OrdinalIgnoreCase)) {
+        throw "install-skill-mesh: REFUSING router path outside its named home."
+    }
+    $cursor = $full
+    while ($cursor.Length -ge $fullRoot.Length) {
+        if (Test-Path -LiteralPath $cursor) {
+            $item = Get-Item -LiteralPath $cursor -Force
+            if (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+                throw "install-skill-mesh: REFUSING router path with reparse component."
+            }
+        }
+        if ($cursor.Equals($fullRoot, [System.StringComparison]::OrdinalIgnoreCase)) { break }
+        $parent = [System.IO.Path]::GetDirectoryName($cursor)
+        if ([string]::IsNullOrEmpty($parent) -or $parent -eq $cursor) { break }
+        $cursor = $parent
+    }
+    return $full
+}
+
+function Get-RouterShimPath([string]$shimHome) {
+    if (-not [System.IO.Path]::IsPathRooted($shimHome) -or
+        -not (Test-Path -LiteralPath $shimHome -PathType Container)) {
+        throw 'install-skill-mesh: -RouterShimHome must name an existing absolute directory.'
+    }
+    $root = [System.IO.Path]::GetFullPath($shimHome).TrimEnd('\', '/')
+    if ((Get-CanonicalRealPath -InputPath $root) -cne $root) {
+        throw 'install-skill-mesh: REFUSING reparse RouterShimHome.'
+    }
+    $path = Join-Path $root '.claude\lib\skill-router.ps1'
+    return (Assert-LiteralRouterPath $path $root)
+}
+
+function Get-RecordedRouterShims($ledger, [string]$runtimePath) {
+    $records = @(Get-Field $ledger 'router_shims' @())
+    $seen = New-CIStringSet
+    $paths = New-Object System.Collections.Generic.List[string]
+    $out = @()
+    foreach ($record in $records) {
+        $path = [string](Get-Field $record 'path' '')
+        $target = [string](Get-Field $record 'target' '')
+        $digest = [string](Get-Field $record 'sha256' '')
+        if (-not [System.IO.Path]::IsPathRooted($path) -or
+            $path -cnotmatch '(?i)\\\.claude\\lib\\skill-router\.ps1$' -or
+            $digest -cnotmatch '^[0-9a-f]{64}$' -or
+            -not $target.Equals($runtimePath, [System.StringComparison]::OrdinalIgnoreCase) -or
+            -not $seen.Add($path)) {
+            throw 'install-skill-mesh: REFUSING malformed router_shims record.'
+        }
+        $shimHome = [System.IO.Path]::GetDirectoryName(
+            [System.IO.Path]::GetDirectoryName([System.IO.Path]::GetDirectoryName($path)))
+        $derived = Get-RouterShimPath $shimHome
+        if (-not $derived.Equals($path, [System.StringComparison]::OrdinalIgnoreCase)) {
+            throw 'install-skill-mesh: REFUSING router_shims path that cannot be re-derived.'
+        }
+        $paths.Add($path)
+        $out += [PSCustomObject]@{ path = $derived; target = $runtimePath; sha256 = $digest }
+    }
+    $sorted = $paths.ToArray()
+    [Array]::Sort($sorted, [System.StringComparer]::Ordinal)
+    for ($i = 0; $i -lt $sorted.Length; $i++) {
+        if (-not [string]::Equals($sorted[$i], [string]$out[$i].path,
+                [System.StringComparison]::Ordinal)) {
+            throw 'install-skill-mesh: REFUSING noncanonical router_shims order.'
+        }
+    }
+    return , $out
+}
+
+function Assert-RouterFilePreimage([string]$path, [string]$recordedHash) {
+    if (Test-Path -LiteralPath $path) {
+        if (-not (Test-Path -LiteralPath $path -PathType Leaf) -or
+            [string]::IsNullOrEmpty($recordedHash) -or
+            (Get-SkillMeshFileSha256 $path) -cne $recordedHash) {
+            throw "install-skill-mesh: REFUSING foreign or changed router file at '$path'."
+        }
+    } elseif (-not [string]::IsNullOrEmpty($recordedHash)) {
+        # A missing owned file may be repaired from the exact current source bytes.
+        return
+    }
+}
+
+function Write-RouterBytes([string]$path, [byte[]]$bytes, [string]$root,
+        [string]$preHash, [string]$postHash) {
+    $safe = Assert-LiteralRouterPath $path $root
+    Assert-RouterFilePreimage $safe $preHash
+    $parent = [System.IO.Path]::GetDirectoryName($safe)
+    if (-not (Test-Path -LiteralPath $parent)) {
+        [System.IO.Directory]::CreateDirectory($parent) | Out-Null
+    }
+    $safe = Assert-LiteralRouterPath $path $root
+    Assert-RouterFilePreimage $safe $preHash
+    $safeTemp = Assert-LiteralRouterPath ($safe + '.' + [Guid]::NewGuid().ToString('N') + '.tmp') $root
+    try {
+        [System.IO.File]::WriteAllBytes($safeTemp, $bytes)
+        if ((Get-SkillMeshFileSha256 $safeTemp) -cne $postHash) {
+            throw 'install-skill-mesh: router stage hash mismatch.'
+        }
+        $safe = Assert-LiteralRouterPath $path $root
+        Assert-RouterFilePreimage $safe $preHash
+        if (Test-Path -LiteralPath $safe) {
+            $safeDiscard = Assert-LiteralRouterPath ($safe + '.' + [Guid]::NewGuid().ToString('N') + '.old') $root
+            try { [System.IO.File]::Replace($safeTemp, $safe, $safeDiscard) }
+            finally { if (Test-Path -LiteralPath $safeDiscard) { Remove-Item -LiteralPath $safeDiscard -Force } }
+        } else { [System.IO.File]::Move($safeTemp, $safe) }
+        if ((Get-SkillMeshFileSha256 $safe) -cne $postHash) {
+            throw 'install-skill-mesh: router postimage hash mismatch.'
+        }
+    } finally {
+        if (Test-Path -LiteralPath $safeTemp) { Remove-Item -LiteralPath $safeTemp -Force }
+    }
+}
+
+function Get-RouterStateDir([string]$homeAbs) {
+    return (Assert-LiteralRouterPath (Join-Path $homeAbs '.skill-mesh-router-state') $homeAbs)
+}
+
+function Get-RouterActionPath($action, [string]$homeAbs) {
+    $kind = [string](Get-Field $action 'kind' '')
+    $path = [string](Get-Field $action 'path' '')
+    if ($kind -ceq 'runtime') {
+        $expected = Join-Path $homeAbs 'runtime\skill-router.ps1'
+        $root = $homeAbs
+    } elseif ($kind -ceq 'provider') {
+        $rel = [string](Get-Field $action 'rel' '')
+        $provider = [string](Get-Field $action 'provider' '')
+        $expected = Assert-ProviderTargetDomain $rel $provider $homeAbs
+        $root = $homeAbs
+    } elseif ($kind -ceq 'shim') {
+        $shimHome = [string](Get-Field $action 'shim_home' '')
+        $expected = Get-RouterShimPath $shimHome
+        $root = $shimHome
+    } else { throw 'install-skill-mesh: invalid router journal action kind.' }
+    $safe = Assert-LiteralRouterPath $expected $root
+    if (-not $safe.Equals($path, [System.StringComparison]::Ordinal)) {
+        throw 'install-skill-mesh: router journal path does not match its derivation.'
+    }
+    return $safe
+}
+
+function Get-RouterCurrentHash([string]$path) {
+    if (-not (Test-Path -LiteralPath $path)) { return $null }
+    if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
+        throw 'install-skill-mesh: router transaction target is not a regular file.'
+    }
+    return (Get-SkillMeshFileSha256 $path)
+}
+
+function Write-DurableRouterFile([string]$path, [byte[]]$bytes) {
+    $stream = New-Object System.IO.FileStream($path,
+        [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write,
+        [System.IO.FileShare]::None)
+    try {
+        $stream.Write($bytes, 0, $bytes.Length)
+        $stream.Flush($true)
+    } finally { $stream.Dispose() }
+}
+
+function New-RouterJournalAction([string]$kind, [string]$path, [string]$root,
+        $postHash, [string]$rel = '', [string]$provider = '',
+        [string]$shimHome = '') {
+    $safe = Assert-LiteralRouterPath $path $root
+    $preHash = Get-RouterCurrentHash $safe
+    return [PSCustomObject]@{
+        kind = $kind; path = $safe; rel = $rel; provider = $provider
+        shim_home = $shimHome; pre_hash = $preHash; post_hash = $postHash
+        preimage = $null; postimage = $null
+    }
+}
+
+function Publish-RouterJournal([string]$homeAbs, [string]$provider, $actions, $intendedLedger) {
+    $state = Get-RouterStateDir $homeAbs
+    if (Test-Path -LiteralPath $state) {
+        throw 'install-skill-mesh: REFUSING unresolved router transaction state.'
+    }
+    [System.IO.Directory]::CreateDirectory($state) | Out-Null
+    $published = $false
+    try {
+        for ($i = 0; $i -lt @($actions).Count; $i++) {
+            $action = $actions[$i]
+            if ([string]$action.kind -in @('runtime', 'shim')) {
+                $postBytes = if ([string]$action.kind -ceq 'runtime') {
+                    [System.IO.File]::ReadAllBytes((Join-Path $REPO_ROOT 'runtime\skill-router.ps1'))
+                } else {
+                    (New-SkillMeshRouterShimArtifact -TargetRouter `
+                        (Join-Path $homeAbs 'runtime\skill-router.ps1')).Bytes
+                }
+                if ((Get-BytesSha256 $postBytes) -cne [string]$action.post_hash) {
+                    throw 'install-skill-mesh: router postimage changed during staging.'
+                }
+                $postLeaf = 'post-' + $i.ToString('D6') + '.bin'
+                $postimage = Assert-LiteralRouterPath (Join-Path $state $postLeaf) $homeAbs
+                Write-DurableRouterFile $postimage $postBytes
+                if ((Get-SkillMeshFileSha256 $postimage) -cne [string]$action.post_hash) {
+                    throw 'install-skill-mesh: router postimage staging failed.'
+                }
+                $action.postimage = $postLeaf
+            }
+            if ($null -eq $action.pre_hash) { continue }
+            $safe = Get-RouterActionPath $action $homeAbs
+            if ((Get-RouterCurrentHash $safe) -cne [string]$action.pre_hash) {
+                throw 'install-skill-mesh: router preimage changed during staging.'
+            }
+            $leaf = 'pre-' + $i.ToString('D6') + '.bin'
+            $preimage = Assert-LiteralRouterPath (Join-Path $state $leaf) $homeAbs
+            Write-DurableRouterFile $preimage ([System.IO.File]::ReadAllBytes($safe))
+            if ((Get-SkillMeshFileSha256 $preimage) -cne [string]$action.pre_hash) {
+                throw 'install-skill-mesh: router preimage staging failed.'
+            }
+            $action.preimage = $leaf
+        }
+        $ledgerJson = $intendedLedger | ConvertTo-Json -Depth 8
+        $ledgerBytes = (New-Object System.Text.UTF8Encoding($false)).GetBytes($ledgerJson)
+        $record = [PSCustomObject]@{
+            tool = 'skill-mesh'; router_journal_version = 1
+            provider = $provider
+            home = $homeAbs; expected_ledger_hash = $script:LedgerExpectedHash
+            intended_ledger_json = $ledgerJson
+            intended_ledger_sha256 = (Get-BytesSha256 $ledgerBytes)
+            actions = @($actions)
+        }
+        $journal = Assert-LiteralRouterPath (Join-Path $state 'journal.json') $homeAbs
+        Write-DurableRouterFile $journal `
+            ((New-Object System.Text.UTF8Encoding($false)).GetBytes(
+                ($record | ConvertTo-Json -Depth 12)))
+        $null = Read-RouterJournal $homeAbs
+        $published = $true
+    } finally {
+        if (-not $published) {
+            $checked = Get-RouterStateDir $homeAbs
+            if ($checked -ceq $state -and (Test-Path -LiteralPath $checked)) {
+                [System.IO.Directory]::Delete($checked, $true)
+            }
+        }
+    }
+}
+
+function Read-RouterJournal([string]$homeAbs) {
+    $state = Get-RouterStateDir $homeAbs
+    $journal = Assert-LiteralRouterPath (Join-Path $state 'journal.json') $homeAbs
+    if (-not (Test-Path -LiteralPath $journal -PathType Leaf)) {
+        throw 'install-skill-mesh: REFUSING incomplete router transaction journal.'
+    }
+    $record = [System.IO.File]::ReadAllText($journal, [System.Text.Encoding]::UTF8) |
+        ConvertFrom-Json
+    if ([string](Get-Field $record 'tool' '') -cne 'skill-mesh' -or
+        [string](Get-Field $record 'router_journal_version' '') -cne '1' -or
+        [string](Get-Field $record 'home' '') -cne $homeAbs) {
+        throw 'install-skill-mesh: REFUSING invalid router transaction journal.'
+    }
+    $ledgerJson = [string](Get-Field $record 'intended_ledger_json' '')
+    $ledgerHash = Get-BytesSha256 `
+        ((New-Object System.Text.UTF8Encoding($false)).GetBytes($ledgerJson))
+    if ($ledgerHash -cne [string](Get-Field $record 'intended_ledger_sha256' '') -or
+        [string]::IsNullOrEmpty($ledgerJson)) {
+        throw 'install-skill-mesh: REFUSING invalid router journal ledger binding.'
+    }
+    $intended = $ledgerJson | ConvertFrom-Json
+    if ([string](Get-Field $intended 'ledger_version' '') -cne '3' -or
+        [string](Get-Field $intended 'tool' '') -cne 'skill-mesh') {
+        throw 'install-skill-mesh: REFUSING invalid intended ledger.'
+    }
+    $journalProvider = [string](Get-Field $record 'provider' '')
+    if (-not $DISCOVERY_SUBDIR.Contains($journalProvider) -or
+        $null -eq $intended.installs.PSObject.Properties[$journalProvider]) {
+        throw 'install-skill-mesh: REFUSING invalid router journal provider.'
+    }
+    $runtimeRow = Get-Field $intended 'shared_runtime'
+    if ([string](Get-Field $runtimeRow 'path' '') -cne 'runtime/skill-router.ps1' -or
+        [string](Get-Field $runtimeRow 'sha256' '') -cnotmatch '^[0-9a-f]{64}$') {
+        throw 'install-skill-mesh: REFUSING invalid intended shared runtime.'
+    }
+    $expectedShims = @{}
+    foreach ($shim in @(Get-Field $intended 'router_shims' @())) {
+        $shimPath = [string](Get-Field $shim 'path' '')
+        if ($expectedShims.ContainsKey($shimPath) -or
+            [string](Get-Field $shim 'target' '') -cne
+                (Join-Path $homeAbs 'runtime\skill-router.ps1') -or
+            [string](Get-Field $shim 'sha256' '') -cnotmatch '^[0-9a-f]{64}$') {
+            throw 'install-skill-mesh: REFUSING invalid intended router shims.'
+        }
+        $expectedShims[$shimPath] = [string]$shim.sha256
+    }
+    $seenActionPaths = New-CIStringSet
+    $seenRuntime = 0
+    $seenShims = 0
+    $entry = $intended.installs.PSObject.Properties[$journalProvider].Value
+    $ownedHashes = Get-Field $entry 'owned_file_hashes'
+    foreach ($action in @($record.actions)) {
+        $safe = Get-RouterActionPath $action $homeAbs
+        if (-not $seenActionPaths.Add($safe)) {
+            throw 'install-skill-mesh: REFUSING duplicate router journal action.'
+        }
+        $pre = Get-Field $action 'pre_hash'
+        $post = Get-Field $action 'post_hash'
+        if (($null -ne $pre -and [string]$pre -cnotmatch '^[0-9a-f]{64}$') -or
+            ($null -ne $post -and [string]$post -cnotmatch '^[0-9a-f]{64}$')) {
+            throw 'install-skill-mesh: REFUSING malformed router journal hash.'
+        }
+        if ([string]$action.kind -ceq 'runtime') {
+            $seenRuntime++
+            if ([string]$post -cne [string]$runtimeRow.sha256) {
+                throw 'install-skill-mesh: REFUSING runtime action and ledger mismatch.'
+            }
+        } elseif ([string]$action.kind -ceq 'shim') {
+            $seenShims++
+            if (-not $expectedShims.ContainsKey($safe) -or
+                [string]$post -cne [string]$expectedShims[$safe]) {
+                throw 'install-skill-mesh: REFUSING shim action and ledger mismatch.'
+            }
+        } elseif ([string]$action.kind -ceq 'provider') {
+            if ([string]$action.provider -cne $journalProvider) {
+                throw 'install-skill-mesh: REFUSING provider action mismatch.'
+            }
+            $expectedOwnedHash = Get-Field $ownedHashes ([string]$action.rel)
+            if ([string]$expectedOwnedHash -cne [string]$post) {
+                throw 'install-skill-mesh: REFUSING provider action and ledger mismatch.'
+            }
+        }
+        $leaf = Get-Field $action 'preimage'
+        $postLeaf = Get-Field $action 'postimage'
+        if ([string]$action.kind -in @('runtime', 'shim')) {
+            if ([string]$postLeaf -cnotmatch '^post-[0-9]{6}\.bin$') {
+                throw 'install-skill-mesh: REFUSING malformed router postimage path.'
+            }
+            $postimage = Assert-LiteralRouterPath (Join-Path $state $postLeaf) $homeAbs
+            if ((Get-SkillMeshFileSha256 $postimage) -cne [string]$post) {
+                throw 'install-skill-mesh: REFUSING unauthenticated router postimage.'
+            }
+        }
+        if ($null -ne $pre) {
+            if ([string]$leaf -cnotmatch '^pre-[0-9]{6}\.bin$') {
+                throw 'install-skill-mesh: REFUSING malformed router preimage path.'
+            }
+            $preimage = Assert-LiteralRouterPath (Join-Path $state $leaf) $homeAbs
+            if ((Get-SkillMeshFileSha256 $preimage) -cne [string]$pre) {
+                throw 'install-skill-mesh: REFUSING unauthenticated router preimage.'
+            }
+        }
+    }
+    if ($seenRuntime -ne 1 -or $seenShims -ne $expectedShims.Count) {
+        throw 'install-skill-mesh: REFUSING incomplete router journal action set.'
+    }
+    return $record
+}
+
+function Remove-RouterJournal([string]$homeAbs) {
+    $state = Get-RouterStateDir $homeAbs
+    if ((Test-Path -LiteralPath $state) -and
+        $state -ceq (Join-Path $homeAbs '.skill-mesh-router-state')) {
+        [System.IO.Directory]::Delete($state, $true)
+    }
+}
+
+function Invoke-RouterJournalRecovery([string]$homeAbs, [switch]$ForceRollback) {
+    $state = Get-RouterStateDir $homeAbs
+    if (-not (Test-Path -LiteralPath $state)) { return }
+    $record = Read-RouterJournal $homeAbs
+    $shimPaths = [string[]]@($record.actions | Where-Object { $_.kind -ceq 'shim' } |
+        ForEach-Object { $_.path })
+    [Array]::Sort($shimPaths, [System.StringComparer]::Ordinal)
+    $recoveryLocks = @()
+    try {
+        foreach ($shimPath in $shimPaths) {
+            $lockHash = Get-BytesSha256 ([System.Text.Encoding]::UTF8.GetBytes($shimPath))
+            $mutex = New-Object System.Threading.Mutex($false, ('Local\skill-mesh-router-' + $lockHash))
+            try {
+                try { $held = $mutex.WaitOne(0) }
+                catch [System.Threading.AbandonedMutexException] { $held = $true }
+                if (-not $held) { throw 'router recovery shim is locked by another installer.' }
+                $recoveryLocks += $mutex
+            } catch {
+                $mutex.Dispose()
+                throw
+            }
+        }
+        $record = Read-RouterJournal $homeAbs
+    $ledgerPath = Resolve-Contained (Get-LedgerPath $homeAbs) $homeAbs
+    $ledgerCurrent = Get-RouterCurrentHash $ledgerPath
+    $postLedgerHash = Get-BytesSha256 `
+        ((New-Object System.Text.UTF8Encoding($false)).GetBytes(
+            [string]$record.intended_ledger_json))
+    $oldLedgerHash = Get-Field $record 'expected_ledger_hash'
+    if ([string]$ledgerCurrent -cne [string]$oldLedgerHash -and
+        [string]$ledgerCurrent -cne [string]$postLedgerHash) {
+        throw 'install-skill-mesh: REFUSING router recovery with ledger drift.'
+    }
+    $states = @()
+    foreach ($action in @($record.actions)) {
+        $safe = Get-RouterActionPath $action $homeAbs
+        $actual = Get-RouterCurrentHash $safe
+        $pre = Get-Field $action 'pre_hash'
+        $post = Get-Field $action 'post_hash'
+        if ([string]$actual -cne [string]$pre -and
+            [string]$actual -cne [string]$post) {
+            throw 'install-skill-mesh: REFUSING router recovery with target drift.'
+        }
+        $states += [PSCustomObject]@{ action = $action; actual = $actual }
+    }
+    $allPost = @($states | Where-Object {
+        [string]$_.actual -cne [string](Get-Field $_.action 'post_hash') }).Count -eq 0
+    if ($allPost -and -not $ForceRollback) {
+        if ([string]$ledgerCurrent -cne [string]$postLedgerHash) {
+            $safeTemp = Assert-LiteralRouterPath ($ledgerPath + '.' + [Guid]::NewGuid().ToString('N') + '.tmp') $homeAbs
+            try {
+                Write-DurableRouterFile $safeTemp `
+                    ((New-Object System.Text.UTF8Encoding($false)).GetBytes(
+                        [string]$record.intended_ledger_json))
+                if ($null -eq $ledgerCurrent) { [System.IO.File]::Move($safeTemp, $ledgerPath) }
+                else {
+                    $safeDiscard = Assert-LiteralRouterPath ($ledgerPath + '.' + [Guid]::NewGuid().ToString('N') + '.old') $homeAbs
+                    try { [System.IO.File]::Replace($safeTemp, $ledgerPath, $safeDiscard) }
+                    finally { if (Test-Path -LiteralPath $safeDiscard) { Remove-Item -LiteralPath $safeDiscard -Force } }
+                }
+            } finally { if (Test-Path -LiteralPath $safeTemp) { Remove-Item -LiteralPath $safeTemp -Force } }
+        }
+        if ((Get-SkillMeshFileSha256 $ledgerPath) -cne $postLedgerHash) {
+            throw 'install-skill-mesh: router recovery ledger verification failed.'
+        }
+    } else {
+        if ([string]$ledgerCurrent -cne [string]$oldLedgerHash) {
+            throw 'install-skill-mesh: REFUSING rollback after ledger publication.'
+        }
+        [Array]::Reverse($states)
+        foreach ($stateRow in $states) {
+            $action = $stateRow.action
+            $path = Get-RouterActionPath $action $homeAbs
+            $pre = Get-Field $action 'pre_hash'
+            $post = Get-Field $action 'post_hash'
+            if ([string]$stateRow.actual -ceq [string]$pre) { continue }
+            if ($null -eq $pre) {
+                if ([string](Get-RouterCurrentHash $path) -cne [string]$post) {
+                    throw 'install-skill-mesh: router rollback target drift.'
+                }
+                $safePath = Get-RouterActionPath $action $homeAbs
+                Remove-Item -LiteralPath $safePath -Force
+            } else {
+                $preimage = Assert-LiteralRouterPath (Join-Path $state $action.preimage) $homeAbs
+                $root = if ([string]$action.kind -ceq 'shim') { [string]$action.shim_home } else { $homeAbs }
+                Write-RouterBytes $path ([System.IO.File]::ReadAllBytes($preimage)) `
+                    $root $post $pre
+            }
+            if ([string](Get-RouterCurrentHash $path) -cne [string]$pre) {
+                throw 'install-skill-mesh: router rollback post-check failed.'
+            }
+        }
+        if (Test-Path -LiteralPath (Get-WriteAheadPath $homeAbs)) {
+            Remove-InstallWriteAhead $homeAbs
+        }
+    }
+    Remove-RouterJournal $homeAbs
+    } finally {
+        foreach ($heldMutex in $recoveryLocks) {
+            try { $heldMutex.ReleaseMutex() } finally { $heldMutex.Dispose() }
+        }
+    }
+}
+
 function Invoke-Uninstall([string]$homeAbs) {
     $ledger = Read-Ledger $homeAbs
     # A prior install may have changed payload bytes but been interrupted before
@@ -1683,6 +2155,19 @@ function Invoke-Uninstall([string]$homeAbs) {
     # Complete authorization preflight before the first deletion. A mismatch is a
     # true no-op, including byte-identical ledger preservation.
     Assert-OwnedFilesRemovable $homeAbs $entry $removalHashes $forcedRels $payloadRootAbs
+    $lastProvider = @($ledger.installs.PSObject.Properties).Count -eq 1
+    $shimRecordsBefore = @(Get-Field $ledger 'router_shims' @())
+    if ($lastProvider -and $shimRecordsBefore.Count -eq 0) {
+        $runtimeRecord = Get-Field $ledger 'shared_runtime'
+        if ($null -ne $runtimeRecord) {
+            $runtimePath = Assert-LiteralRouterPath (Join-Path $homeAbs 'runtime\skill-router.ps1') $homeAbs
+            if ([string](Get-Field $runtimeRecord 'path' '') -cne 'runtime/skill-router.ps1' -or
+                [string](Get-Field $runtimeRecord 'sha256' '') -cnotmatch '^[0-9a-f]{64}$') {
+                throw 'install-skill-mesh: REFUSING malformed shared_runtime record.'
+            }
+            Assert-RouterFilePreimage $runtimePath $runtimeRecord.sha256
+        }
+    }
     try {
         Remove-OwnedFiles $homeAbs $entry $removalHashes $forcedRels $payloadRootAbs
     } catch {
@@ -1702,7 +2187,7 @@ function Invoke-Uninstall([string]$homeAbs) {
         foreach ($rel in $remaining) {
             $reconciledHashes[$rel] = Get-OwnedHash $validHashes ([string]$rel)
         }
-        $reconcileIdentity = if ([string](Get-Field $ledger 'ledger_version') -eq '2') {
+        $reconcileIdentity = if ([string](Get-Field $ledger 'ledger_version') -in @('2', '3')) {
             New-InstallIdentity
         } else { $null }
         $reconciled = New-InstallEntry $Provider $subdir $remaining `
@@ -1714,7 +2199,21 @@ function Invoke-Uninstall([string]$homeAbs) {
     # Update the ledger. Directories deliberately remain: created_dirs is audit data,
     # not durable deletion authority.
     Remove-InstallEntry $ledger $Provider
-    if (Test-InstallsEmpty $ledger) {
+    $retainedShims = @(Get-Field $ledger 'router_shims' @())
+    if ((Test-InstallsEmpty $ledger) -and $retainedShims.Count -eq 0) {
+        $runtimeRecord = Get-Field $ledger 'shared_runtime'
+        if ($null -ne $runtimeRecord) {
+            $runtimePath = Assert-LiteralRouterPath (Join-Path $homeAbs 'runtime\skill-router.ps1') $homeAbs
+            if ([string](Get-Field $runtimeRecord 'path' '') -cne 'runtime/skill-router.ps1' -or
+                [string](Get-Field $runtimeRecord 'sha256' '') -cnotmatch '^[0-9a-f]{64}$') {
+                throw 'install-skill-mesh: REFUSING malformed shared_runtime record.'
+            }
+            if (Test-Path -LiteralPath $runtimePath) {
+                Assert-RouterFilePreimage $runtimePath $runtimeRecord.sha256
+                $safeRuntime = Assert-LiteralRouterPath $runtimePath $homeAbs
+                Remove-Item -LiteralPath $safeRuntime -Force
+            }
+        }
         $safeLedger = Resolve-Contained (Get-LedgerPath $homeAbs) $homeAbs
         if (Test-Path -LiteralPath $safeLedger) {
             if ((Get-SkillMeshFileSha256 $safeLedger) -cne $script:LedgerExpectedHash) {
@@ -1727,6 +2226,10 @@ function Invoke-Uninstall([string]$homeAbs) {
         Write-Ledger $homeAbs $ledger
     }
     Write-Host "install-skill-mesh: uninstalled '$Provider' from $homeAbs."
+    if ($retainedShims.Count -gt 0) {
+        Write-Host 'install-skill-mesh: shared runtime and recorded router shims remain usable:'
+        foreach ($record in $retainedShims) { Write-Host "  $($record.path)" }
+    }
 }
 
 # -- Install (transactional: validate -> commit) ------------------------------
@@ -1741,6 +2244,36 @@ function Invoke-Install([string]$homeAbs) {
     # authority. This makes a plain retry converge without -Force after a final
     # ledger publication failure.
     $ledger = Invoke-InstallWriteAheadRecovery $homeAbs $ledger
+    $runtimePath = Join-Path $homeAbs 'runtime\skill-router.ps1'
+    $runtimePath = Assert-LiteralRouterPath $runtimePath $homeAbs
+    $runtimeSource = Join-Path $REPO_ROOT 'runtime\skill-router.ps1'
+    $runtimeBytes = [System.IO.File]::ReadAllBytes($runtimeSource)
+    $runtimePostHash = Get-BytesSha256 $runtimeBytes
+    $runtimeRecord = Get-Field $ledger 'shared_runtime'
+    $runtimePreHash = ''
+    if ($null -ne $runtimeRecord) {
+        if ([string](Get-Field $runtimeRecord 'path' '') -cne 'runtime/skill-router.ps1' -or
+            [string](Get-Field $runtimeRecord 'sha256' '') -cnotmatch '^[0-9a-f]{64}$') {
+            throw 'install-skill-mesh: REFUSING malformed shared_runtime record.'
+        }
+        $runtimePreHash = [string]$runtimeRecord.sha256
+    }
+    Assert-RouterFilePreimage $runtimePath $runtimePreHash
+    $routerRecords = Get-RecordedRouterShims $ledger $runtimePath
+    if (-not [string]::IsNullOrEmpty($RouterShimHome)) {
+        $explicitPath = Get-RouterShimPath $RouterShimHome
+        if (-not @($routerRecords | Where-Object { $_.path -ceq $explicitPath }).Count) {
+            $routerRecords += [PSCustomObject]@{ path = $explicitPath; target = $runtimePath; sha256 = '' }
+        }
+    }
+    $routerPaths = [string[]]@($routerRecords | ForEach-Object { $_.path })
+    [Array]::Sort($routerPaths, [System.StringComparer]::Ordinal)
+    $orderedRecords = @()
+    foreach ($routerPath in $routerPaths) {
+        $orderedRecords += @($routerRecords | Where-Object { $_.path -ceq $routerPath })[0]
+    }
+    $routerRecords = $orderedRecords
+    $routerLocks = @()
     $prior = Get-InstallEntry $ledger $Provider
     $subdir = $DISCOVERY_SUBDIR[$Provider]
     # Prior paths scope candidates. Only a complete valid hash map grants authority.
@@ -1751,6 +2284,28 @@ function Invoke-Install([string]$homeAbs) {
     $stageDir = ''
     $installIdentity = New-InstallIdentity
     try {
+        foreach ($record in $routerRecords) {
+            $lockHash = Get-BytesSha256 ([System.Text.Encoding]::UTF8.GetBytes($record.path))
+            $mutex = New-Object System.Threading.Mutex($false, ('Local\skill-mesh-router-' + $lockHash))
+            try {
+                try { $held = $mutex.WaitOne(0) }
+                catch [System.Threading.AbandonedMutexException] { $held = $true }
+                if (-not $held) { throw 'router shim is locked by another installer.' }
+                $routerLocks += $mutex
+            } catch {
+                $mutex.Dispose()
+                throw
+            }
+        }
+        foreach ($record in $routerRecords) {
+            $recordHome = [System.IO.Path]::GetDirectoryName(
+                [System.IO.Path]::GetDirectoryName(
+                    [System.IO.Path]::GetDirectoryName($record.path)))
+            if ((Get-RouterShimPath $recordHome) -cne $record.path) {
+                throw 'install-skill-mesh: router path changed after lock.'
+            }
+            Assert-RouterFilePreimage $record.path $record.sha256
+        }
         # ================= VALIDATE (no change to the install home) =============
         $resolved = Resolve-SourceProfileDir $Provider
         $sourceDir = $resolved[0]
@@ -1863,7 +2418,7 @@ function Invoke-Install([string]$homeAbs) {
         $priorInstalledAt = if ($null -ne $prior) {
             Get-Field $prior 'installed_at_utc' 'unknown'
         } else { 'unknown' }
-        if ($sourceLedgerVersion -ceq '2' -and
+        if ($sourceLedgerVersion -in @('2', '3') -and
             $null -ne $prior -and
             (Test-ValidInstallTimestamp $priorInstalledAt) -and
             [string](Get-Field $prior 'release_tag' 'unknown') -ceq $installIdentity.release_tag -and
@@ -1964,12 +2519,94 @@ function Invoke-Install([string]$homeAbs) {
             if (-not [string]::IsNullOrWhiteSpace([string]$d)) { [void]$createdSet.Add([string]$d) }
         }
 
+        # Predict provider directories for the intended ledger before the first
+        # payload write. The later tracked-directory loop adds the same names.
+        foreach ($pair in $pairs) {
+            $cursor = [System.IO.Path]::GetDirectoryName([string]$pair[1])
+            while ($cursor.Length -gt $homeAbs.Length -and
+                $cursor.StartsWith($homeAbs + '\', [System.StringComparison]::OrdinalIgnoreCase)) {
+                if (-not (Test-Path -LiteralPath $cursor)) {
+                    [void]$createdSet.Add((ConvertTo-PosixRel $cursor $homeAbs))
+                }
+                $cursor = [System.IO.Path]::GetDirectoryName($cursor)
+            }
+        }
+
         # Ensure the install home exists BEFORE the copy loop so Write-Ledger always
         # has a parent dir -- even for a ZERO-file provider install (New-TrackedDir
         # otherwise runs only per copied file). Record '.' only if we created it.
         if (-not (Test-Path -LiteralPath $homeAbs)) {
             New-Item -ItemType Directory -Path $homeAbs -Force | Out-Null
             [void]$createdSet.Add('.')
+        }
+
+        $journalActions = @()
+        $runtimeAction = New-RouterJournalAction 'runtime' $runtimePath $homeAbs $runtimePostHash
+        if ($null -ne $runtimeAction.pre_hash -and
+            [string]$runtimeAction.pre_hash -cne [string]$runtimePreHash) {
+            throw 'install-skill-mesh: SECURITY -- shared runtime changed after preflight.'
+        }
+        $journalActions += $runtimeAction
+        $intendedOwned = @()
+        $intendedHashes = @{}
+        foreach ($pair in $pairs) {
+            $rel = [string]$pair[2]
+            $intendedOwned += $rel
+            $intendedHashes[$rel] = [string]$pair[3]
+            $providerAction = New-RouterJournalAction 'provider' ([string]$pair[1]) `
+                $homeAbs ([string]$pair[3]) $rel $Provider
+            $expectedPre = if ($forcePreHashes.ContainsKey($rel)) {
+                [string]$forcePreHashes[$rel]
+            } elseif ($routinePreHashes.ContainsKey($rel)) {
+                [string]$routinePreHashes[$rel]
+            } elseif ($exactIncomingRels.Contains($rel)) {
+                [string]$pair[3]
+            } else { $null }
+            if ([string]$providerAction.pre_hash -cne [string]$expectedPre) {
+                throw "install-skill-mesh: SECURITY -- provider target '$rel' changed after preflight."
+            }
+            $journalActions += $providerAction
+        }
+        foreach ($rel in @($stalePreHashes.Keys | Sort-Object)) {
+            $safeStale = Assert-ProviderTargetDomain ([string]$rel) $Provider $homeAbs
+            $staleAction = New-RouterJournalAction 'provider' $safeStale `
+                $homeAbs $null ([string]$rel) $Provider
+            if ([string]$staleAction.pre_hash -cne [string]$stalePreHashes[$rel]) {
+                throw "install-skill-mesh: SECURITY -- stale target '$rel' changed after preflight."
+            }
+            $journalActions += $staleAction
+        }
+        $intendedShims = @()
+        foreach ($shimRecord in $routerRecords) {
+            $shimHome = [System.IO.Path]::GetDirectoryName(
+                [System.IO.Path]::GetDirectoryName(
+                    [System.IO.Path]::GetDirectoryName($shimRecord.path)))
+            $artifact = New-SkillMeshRouterShimArtifact -TargetRouter $runtimePath
+            $shimHash = Get-BytesSha256 $artifact.Bytes
+            $shimAction = New-RouterJournalAction 'shim' $shimRecord.path `
+                $shimHome $shimHash '' '' $shimHome
+            if ($null -ne $shimAction.pre_hash -and
+                [string]$shimAction.pre_hash -cne [string]$shimRecord.sha256) {
+                throw 'install-skill-mesh: SECURITY -- router shim changed after preflight.'
+            }
+            $journalActions += $shimAction
+            $intendedShims += [PSCustomObject]@{
+                path = $shimRecord.path; target = $runtimePath; sha256 = $shimHash
+            }
+        }
+        $intendedLedger = $ledger | ConvertTo-Json -Depth 10 | ConvertFrom-Json
+        $intendedLedger = Convert-LedgerToCurrentSchema $intendedLedger
+        $intendedEntry = New-InstallEntry $Provider $subdir $intendedOwned `
+            $createdSet $intendedHashes $installIdentity
+        Set-InstallEntry $intendedLedger $Provider $intendedEntry
+        $intendedLedger.shared_runtime = [PSCustomObject]@{
+            path = 'runtime/skill-router.ps1'; sha256 = $runtimePostHash
+        }
+        $intendedLedger.router_shims = @($intendedShims)
+        Publish-RouterJournal $homeAbs $Provider $journalActions $intendedLedger
+
+        if ((Get-SkillMeshFileSha256 $runtimePath) -cne $runtimePostHash) {
+            Write-RouterBytes $runtimePath $runtimeBytes $homeAbs $runtimePreHash $runtimePostHash
         }
 
         # The copy loop runs through the SHARED transaction engine
@@ -2218,6 +2855,33 @@ function Invoke-Install([string]$homeAbs) {
                 $ownedFinalHashes $installIdentity
             $ledger = Convert-LedgerToCurrentSchema $ledger
             Set-InstallEntry $ledger $Provider $entry
+            $ledger.shared_runtime = [PSCustomObject]@{
+                path = 'runtime/skill-router.ps1'; sha256 = $runtimePostHash
+            }
+            $newShimRecords = @()
+            foreach ($shimRecord in $routerRecords) {
+                $shimHome = [System.IO.Path]::GetDirectoryName(
+                    [System.IO.Path]::GetDirectoryName(
+                        [System.IO.Path]::GetDirectoryName($shimRecord.path)))
+                $safeShim = Get-RouterShimPath $shimHome
+                $artifact = New-SkillMeshRouterShimArtifact -TargetRouter $runtimePath
+                $shimPostHash = Get-BytesSha256 $artifact.Bytes
+                if ((Get-SkillMeshFileSha256 $safeShim) -cne $shimPostHash) {
+                    Write-RouterBytes $safeShim $artifact.Bytes $shimHome `
+                        $shimRecord.sha256 $shimPostHash
+                }
+                $newShimRecords += [PSCustomObject]@{
+                    path = $safeShim; target = $runtimePath; sha256 = $shimPostHash
+                }
+            }
+            $ledger.router_shims = @($newShimRecords)
+            $ledger = $intendedLedger
+            if ([Environment]::GetEnvironmentVariable('SKILL_MESH_ROUTER_TEST_FAIL_AFTER_SHIMS') -ceq '1') {
+                throw 'install-skill-mesh: TEST -- injected failure after router shims.'
+            }
+            if ([Environment]::GetEnvironmentVariable('SKILL_MESH_ROUTER_TEST_CRASH_AFTER_SHIMS') -ceq '1') {
+                [Environment]::Exit(9)
+            }
             Write-Ledger $homeAbs $ledger
             if ($writeAheadPublished) {
                 if (-not (Test-InstallEntryEquals (Get-InstallEntry $ledger $Provider) $entry `
@@ -2228,8 +2892,15 @@ function Invoke-Install([string]$homeAbs) {
                 # carries the same exact current-byte map and has been re-read.
                 Remove-InstallWriteAhead $homeAbs
             }
+            $verifiedLedger = Read-Ledger $homeAbs
+            if ($script:LedgerStatus -cne 'ok' -or
+                [string](Get-Field $verifiedLedger 'ledger_version') -cne '3') {
+                throw 'install-skill-mesh: final router ledger reread failed.'
+            }
+            Remove-RouterJournal $homeAbs
             Write-Host "install-skill-mesh: installed '$Provider' into $installRoot ($($ownedFinal.Count) files)."
         } catch {
+            if (Test-Path -LiteralPath (Get-RouterStateDir $homeAbs)) { throw }
             # Partial copy / TOCTOU abort: persist a RECONCILED recovery ledger listing
             # only identity-valid candidate files that ACTUALLY exist on disk (prior +
             # written). This is recovery scope, not current-byte identity; the Step
@@ -2273,9 +2944,17 @@ function Invoke-Install([string]$homeAbs) {
             Write-Ledger $homeAbs $ledger
             throw
         }
+    } catch {
+        if (Test-Path -LiteralPath (Get-RouterStateDir $homeAbs)) {
+            Invoke-RouterJournalRecovery $homeAbs -ForceRollback
+        }
+        throw
     } finally {
         if (-not [string]::IsNullOrWhiteSpace($stageDir) -and (Test-Path -LiteralPath $stageDir)) {
             Remove-Item -LiteralPath $stageDir -Recurse -Force
+        }
+        foreach ($heldMutex in $routerLocks) {
+            try { $heldMutex.ReleaseMutex() } finally { $heldMutex.Dispose() }
         }
     }
 }
@@ -2387,6 +3066,7 @@ try {
         (Get-CanonicalRealPath -InputPath $homeLexical) -cne $pinnedHomeReal) {
         throw "install-skill-mesh: SECURITY -- Home identity changed while acquiring its operation lock."
     }
+    Invoke-RouterJournalRecovery $homeAbs
     # Test-only coordination seam for proving cross-process serialization. The value
     # is bounded so an accidentally inherited variable cannot hang an operation.
     $holdText = [Environment]::GetEnvironmentVariable('SKILL_MESH_INSTALL_TEST_HOLD_LOCK_MS')

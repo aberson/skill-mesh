@@ -214,7 +214,7 @@ $SHARED_DIR_NAME = '_shared'
 $LEGACY_ROUTER_REL = '.claude/lib/skill-router.ps1'
 $CANONICAL_ROUTER_REL = 'runtime/skill-router.ps1'
 $MAX_GENERATED_SHIM_BYTES = 12 * 1024
-$LEDGER_VERSIONS_SUPPORTED = @(1, 2)
+$LEDGER_VERSIONS_SUPPORTED = @(1, 2, 3)
 
 # -- Error helper -------------------------------------------------------------
 
@@ -958,6 +958,14 @@ function Get-RouterShimRecords($ledger, $entries, [string]$targetHome,
                     $reason = 'target-path-not-literal'
                 }
             }
+            if ($recordOk -and [string](Get-ObjectField $ledger 'ledger_version' '') -ceq '3') {
+                $recordedDigest = [string](Get-ObjectField $shim 'sha256' '')
+                if ($recordedDigest -cnotmatch '^[0-9a-f]{64}$' -or
+                    (Get-FileSha256 $path) -cne $recordedDigest) {
+                    $recordOk = $false
+                    $reason = 'shim-digest-mismatch'
+                }
+            }
             if ($recordOk) {
                 try {
                     $shimContent = Read-BoundedBytes $path $MAX_GENERATED_SHIM_BYTES
@@ -1066,13 +1074,13 @@ function Get-InstallVerification([string]$homeValue, [int]$index, [string[]]$all
     $version = [string](Get-ObjectField $ledger 'ledger_version' '')
     $installObject = Get-ObjectField $ledger 'installs' $null
     if ([string](Get-ObjectField $ledger 'tool' '') -cne 'skill-mesh' -or
-        ($version -ne '1' -and $version -ne '2') -or
+        ($version -ne '1' -and $version -ne '2' -and $version -ne '3') -or
         $null -eq $installObject -or -not ($installObject -is [System.Management.Automation.PSCustomObject])) {
         $warnings += 'install ledger schema is unsupported'
         $installObject = $null
     }
 
-    $identityUnknown = ($version -ne '2')
+    $identityUnknown = ($version -eq '1')
     if ($identityUnknown -and $version -eq '1') { $warnings += 'identity unknown (schema 1 ledger)' }
     $entryObjects = @()
     if ($null -ne $installObject) {
@@ -1146,7 +1154,7 @@ function Get-InstallVerification([string]$homeValue, [int]$index, [string[]]$all
             $semverPattern = ('^v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)' +
                 '(?:-' + $semverIdentifier + '(?:\.' + $semverIdentifier + ')*)?' +
                 '(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$')
-            if ($version -eq '2' -and
+            if ($version -in @('2', '3') -and
                 (-not (Test-VerificationIdentity $entry 'release_tag' $semverPattern) -or
                  -not (Test-VerificationIdentity $entry 'source_commit' '^[0-9a-f]{40}$') -or
                  -not (Test-VerificationIdentity $entry 'dist_checksums_sha256' '^[0-9a-f]{64}$') -or
@@ -1155,13 +1163,13 @@ function Get-InstallVerification([string]$homeValue, [int]$index, [string[]]$all
                 $ownershipValid = $false
                 $warnings += "malformed release identity for provider $provider"
             }
-            $tag = if ($version -eq '2') {
+            $tag = if ($version -in @('2', '3')) {
                 Get-SafeVerificationIdentity $entry 'release_tag' $semverPattern
             } else { 'unknown' }
-            $commit = if ($version -eq '2') {
+            $commit = if ($version -in @('2', '3')) {
                 Get-SafeVerificationIdentity $entry 'source_commit' '^[0-9a-f]{40}$'
             } else { 'unknown' }
-            $checksum = if ($version -eq '2') {
+            $checksum = if ($version -in @('2', '3')) {
                 Get-SafeVerificationIdentity $entry 'dist_checksums_sha256' '^[0-9a-f]{64}$'
             } else { 'unknown' }
             $installs += [PSCustomObject]@{
@@ -1179,16 +1187,33 @@ function Get-InstallVerification([string]$homeValue, [int]$index, [string[]]$all
         [PSCustomObject]@{ records = @(); valid = $false }
     }
     $routerShims = @($shimState.records)
+    $runtimeValid = $true
+    if ($version -eq '3') {
+        $shared = Get-ObjectField $ledger 'shared_runtime' $null
+        $runtimePath = [System.IO.Path]::GetFullPath(
+            (Join-Path $homeReal ($CANONICAL_ROUTER_REL -replace '/', '\')))
+        $runtimeState = Get-LiteralAbsolutePathState $runtimePath 'file'
+        $runtimeDigest = [string](Get-ObjectField $shared 'sha256' '')
+        if ([string](Get-ObjectField $shared 'path' '') -cne $CANONICAL_ROUTER_REL -or
+            $runtimeDigest -cnotmatch '^[0-9a-f]{64}$' -or
+            -not $runtimeState.ok -or
+            (Get-FileSha256 $runtimePath) -cne $runtimeDigest) {
+            $runtimeValid = $false
+            $warnings += 'shared runtime record or bytes changed'
+        }
+    }
     $allMissing = @($allMissing | Sort-Object -Unique)
     $allChanged = @($allChanged | Sort-Object -Unique)
     $allExtras = @($allExtras | Sort-Object -Unique)
     $allReparses = @($allReparses | Sort-Object -Unique)
-    $ok = ($null -ne $installObject -and $installs.Count -gt 0 -and $ownershipValid -and
-        $ownedTotal -gt 0 -and $allMissing.Count -eq 0 -and $allChanged.Count -eq 0 -and
-        $allReparses.Count -eq 0 -and $shimState.valid)
+    $routerOnly = ($version -eq '3' -and $installs.Count -eq 0 -and $routerShims.Count -gt 0)
+    $ok = ($null -ne $installObject -and ($installs.Count -gt 0 -or $routerOnly) -and
+        $ownershipValid -and ($ownedTotal -gt 0 -or $routerOnly) -and
+        $allMissing.Count -eq 0 -and $allChanged.Count -eq 0 -and
+        $allReparses.Count -eq 0 -and $shimState.valid -and $runtimeValid)
     if ($null -ne $installObject -and $ownedTotal -eq 0) { $warnings += 'installed payload is empty' }
     $reportedVersion = $null
-    if ($version -eq '1' -or $version -eq '2') { $reportedVersion = [int]$version }
+    if ($version -in @('1', '2', '3')) { $reportedVersion = [int]$version }
     elseif ($version -cmatch '^[0-9]{1,9}$') { $reportedVersion = $version }
     return [PSCustomObject]@{
         home_index = $index
